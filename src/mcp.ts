@@ -4,12 +4,16 @@
  * Two stages per the specification:
  *
  * 1. Top-level validation: a regular `mcp.json` inside the plugin root, valid
- *    JSON, the 1.0.0 MCP schema identifier, a required `mcpServers` object,
+ *    JSON, the MCP schema identifier of the SAME Agent Plugins version as
+ *    `plugin.json` (1.0.0 or 1.1.0, §10.1), a required `mcpServers` object,
  *    and no unknown top-level fields. A top-level failure disables the MCP
  *    component for that plugin (the rest of the plugin still loads).
  * 2. Per-entry validation against the declared transport. An invalid entry
  *    skips only that entry. `stdio` and `streamable-http` are supported;
  *    legacy `sse` is valid but unsupported and is skipped with a warning.
+ *    1.1.0 adds an optional per-server `extensions` object; namespaces are
+ *    ignored without validating their (object) contents, and a non-object
+ *    `extensions` or namespace value skips only that server.
  *
  * Mapping to OpenCode (`mapMcpServer`) enforces the runtime rules:
  * `./` commands resolve against the plugin root, are containment-checked and
@@ -23,14 +27,25 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isInside, readJSON, realpathOrNull, resolvedInside } from "./fs.ts";
-import type { McpServer, OpenCodeMcpConfig, Problem } from "./types.ts";
+import type { McpServer, OpenCodeMcpConfig, Problem, SpecVersion } from "./types.ts";
 
-export const MCP_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
+export const MCP_SCHEMA_1_0 = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
+export const MCP_SCHEMA_1_1 = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json";
+export const MCP_SCHEMA = MCP_SCHEMA_1_0;
+
+const MCP_SCHEMAS: ReadonlyMap<string, SpecVersion> = new Map([
+  [MCP_SCHEMA_1_0, "1.0.0"],
+  [MCP_SCHEMA_1_1, "1.1.0"],
+]);
 
 const RESERVED_ENV_KEYS = new Set(["PLUGIN_ROOT", "PLUGIN_DATA"]);
 
 /** Schema pattern for portable `cwd` values. */
 const CWD_PATTERN = /^(?:\.\/|\$\{PLUGIN_ROOT\}(?:\/|$)|\$\{PLUGIN_DATA\}(?:\/|$))/;
+
+/** RFC 9110 field-name token and field-value (visible ASCII, SP, HTAB, obs-text). */
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const HEADER_VALUE_PATTERN = /^[\t\x20-\x7e\x80-\xff]*$/;
 
 /** A bare command token: an executable name, no separators or variables. */
 const BARE_COMMAND_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -47,7 +62,10 @@ function lstatOrNull(p: string): fs.Stats | null {
   }
 }
 
-export function parseMcp(root: string): { servers: McpServer[]; problems: Problem[] } {
+export function parseMcp(
+  root: string,
+  pluginVersion: SpecVersion = "1.0.0"
+): { servers: McpServer[]; problems: Problem[] } {
   const problems: Problem[] = [];
   const servers: McpServer[] = [];
 
@@ -90,11 +108,16 @@ export function parseMcp(root: string): { servers: McpServer[]; problems: Proble
   // --- top-level validation ---
   const topLevelProblems: string[] = [];
   const schema = doc.$schema;
-  if (schema !== MCP_SCHEMA) {
+  const schemaVersion = typeof schema === "string" ? MCP_SCHEMAS.get(schema) : undefined;
+  if (schemaVersion === undefined) {
     topLevelProblems.push(
       typeof schema === "string" && schema !== ""
         ? `unsupported $schema ${JSON.stringify(schema)}`
         : "missing $schema"
+    );
+  } else if (schemaVersion !== pluginVersion) {
+    topLevelProblems.push(
+      `$schema targets Agent Plugins ${schemaVersion} but plugin.json targets ${pluginVersion}`
     );
   }
   if (!isRecord(doc.mcpServers)) topLevelProblems.push("missing mcpServers object");
@@ -114,7 +137,7 @@ export function parseMcp(root: string): { servers: McpServer[]; problems: Proble
   // --- per-entry validation ---
   const entries = doc.mcpServers as Record<string, unknown>;
   for (const [name, entry] of Object.entries(entries)) {
-    const parsedEntry = validateServerEntry(name, entry);
+    const parsedEntry = validateServerEntry(name, entry, pluginVersion);
     if ("error" in parsedEntry) {
       problems.push({
         level: "warning",
@@ -138,8 +161,25 @@ export function parseMcp(root: string): { servers: McpServer[]; problems: Proble
 
 type ServerEntryResult = { server: McpServer } | { error: string };
 
-function validateServerEntry(name: string, entry: unknown): ServerEntryResult {
+/** 1.1.0 per-server `extensions`: an object whose namespace values are objects. */
+function extensionsError(entry: Record<string, unknown>, version: SpecVersion): string | null {
+  if (version === "1.0.0" || entry.extensions === undefined) return null;
+  if (!isRecord(entry.extensions)) return "extensions must be an object";
+  for (const [namespace, value] of Object.entries(entry.extensions)) {
+    if (!isRecord(value)) return `extensions.${namespace} must be an object`;
+  }
+  return null;
+}
+
+function validateServerEntry(
+  name: string,
+  entry: unknown,
+  version: SpecVersion
+): ServerEntryResult {
   if (!isRecord(entry)) return { error: "entry must be a JSON object" };
+  const extensionProblem = extensionsError(entry, version);
+  if (extensionProblem !== null) return { error: extensionProblem };
+  const extensionKey = version === "1.0.0" ? [] : ["extensions"];
   const type = entry.type;
   if (type !== "stdio" && type !== "streamable-http" && type !== "sse") {
     return { error: `unknown or missing transport type ${JSON.stringify(String(type))}` };
@@ -174,7 +214,8 @@ function validateServerEntry(name: string, entry: unknown): ServerEntryResult {
         return { error: "env must be an object of string values" };
       }
       for (const key of Object.keys(entry.env)) {
-        if (RESERVED_ENV_KEYS.has(key)) {
+        // Environment names are case-insensitive on Windows (§9.1).
+        if (RESERVED_ENV_KEYS.has(process.platform === "win32" ? key.toUpperCase() : key)) {
           return { error: `env must not set reserved variable ${key} (it is client-controlled)` };
         }
       }
@@ -188,7 +229,7 @@ function validateServerEntry(name: string, entry: unknown): ServerEntryResult {
       }
     }
     const unknown = Object.keys(entry).filter(
-      (key) => !["type", "command", "args", "env", "cwd"].includes(key)
+      (key) => !["type", "command", "args", "env", "cwd", ...extensionKey].includes(key)
     );
     if (unknown.length > 0)
       return { error: `unknown field(s) ${unknown.map((k) => JSON.stringify(k)).join(", ")}` };
@@ -215,8 +256,26 @@ function validateServerEntry(name: string, entry: unknown): ServerEntryResult {
     ) {
       return { error: "headers must be an object of string values" };
     }
+    const seenHeaders = new Set<string>();
+    for (const [header, value] of Object.entries(entry.headers as Record<string, string>)) {
+      if (!HEADER_NAME_PATTERN.test(header)) {
+        return { error: `header name ${JSON.stringify(header)} is not a valid HTTP field name` };
+      }
+      if (!HEADER_VALUE_PATTERN.test(value)) {
+        return { error: `header ${JSON.stringify(header)} has an invalid HTTP field value` };
+      }
+      const lowered = header.toLowerCase();
+      if (seenHeaders.has(lowered)) {
+        return {
+          error: `header ${JSON.stringify(header)} is duplicated (names are case-insensitive)`,
+        };
+      }
+      seenHeaders.add(lowered);
+    }
   }
-  const unknown = Object.keys(entry).filter((key) => !["type", "url", "headers"].includes(key));
+  const unknown = Object.keys(entry).filter(
+    (key) => !["type", "url", "headers", ...extensionKey].includes(key)
+  );
   if (unknown.length > 0)
     return { error: `unknown field(s) ${unknown.map((k) => JSON.stringify(k)).join(", ")}` };
   return {
@@ -244,7 +303,22 @@ export type McpMappingResult = { config: OpenCodeMcpConfig } | { error: string }
  * `./` commands become absolute (post-containment) paths so the runtime cwd
  * can never redirect which executable runs; `cwd` is containment-checked.
  */
-export function mapMcpServer(server: McpServer, root: string, dataDir: string): McpMappingResult {
+export interface MapOptions {
+  /**
+   * Create `${PLUGIN_DATA}` working directories. Off for servers that are
+   * registered disabled: an untrusted server must not cause filesystem side
+   * effects; the directory is created once the server is enabled.
+   */
+  createDataDirs?: boolean;
+}
+
+export function mapMcpServer(
+  server: McpServer,
+  root: string,
+  dataDir: string,
+  options: MapOptions = {}
+): McpMappingResult {
+  const createDataDirs = options.createDataDirs ?? true;
   if (server.type === "stdio") {
     const command = server.command ?? "";
     const args = server.args ?? [];
@@ -300,7 +374,7 @@ export function mapMcpServer(server: McpServer, root: string, dataDir: string): 
     environment.PLUGIN_ROOT = root;
     environment.PLUGIN_DATA = dataDir;
 
-    const cwdResult = resolveCwd(server.cwd, root, dataDir);
+    const cwdResult = resolveCwd(server.cwd, root, dataDir, createDataDirs);
     if ("error" in cwdResult) return cwdResult;
 
     return { config: { type: "local", command: commandTokens, environment, cwd: cwdResult.cwd } };
@@ -317,8 +391,9 @@ export function mapMcpServer(server: McpServer, root: string, dataDir: string): 
     if (parsed.username !== "" || parsed.password !== "") {
       return { error: `url ${JSON.stringify(url)} must not embed credentials` };
     }
-    if (parsed.hash !== "" || parsed.search !== "") {
-      return { error: `url ${JSON.stringify(url)} must not contain a query or fragment` };
+    // The spec forbids user information and fragments; a query is allowed.
+    if (parsed.hash !== "" || url.includes("#")) {
+      return { error: `url ${JSON.stringify(url)} must not contain a fragment` };
     }
     if (
       parsed.protocol !== "https:" &&
@@ -350,9 +425,13 @@ function deepestExistingAncestor(candidate: string): string | null {
   }
 }
 
+/** `localhost` or an IP literal in a loopback range (127.0.0.0/8, ::1). */
 function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
-  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+  if (host === "localhost" || host === "[::1]" || host === "::1") return true;
+  const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (match === null) return false;
+  return match.slice(1).every((octet) => Number(octet) <= 255);
 }
 
 /**
@@ -364,7 +443,8 @@ function isLoopbackHost(hostname: string): boolean {
 function resolveCwd(
   cwd: string | undefined,
   root: string,
-  dataDir: string
+  dataDir: string,
+  create: boolean
 ): { cwd: string } | { error: string } {
   if (cwd === undefined || cwd === "./" || cwd === ".") return { cwd: root };
 
@@ -382,6 +462,14 @@ function resolveCwd(
     // Validate the deepest existing ancestor BEFORE creating anything, so a
     // symlinked parent cannot make us create a directory outside PLUGIN_DATA.
     const realBoundary = realpathOrNull(dataDir) ?? dataDir;
+    if (!create && realpathOrNull(candidate) === null) {
+      // Disabled server: report the lexical location without creating it.
+      // The full containment check runs again when the server is enabled.
+      if (!isInside(candidate, path.normalize(dataDir))) {
+        return { error: `cwd ${JSON.stringify(cwd)} resolves outside its permitted root` };
+      }
+      return { cwd: candidate };
+    }
     const ancestor = deepestExistingAncestor(candidate);
     if (ancestor === null || !isInside(ancestor, realBoundary)) {
       return { error: `cwd ${JSON.stringify(cwd)} resolves outside its permitted root` };

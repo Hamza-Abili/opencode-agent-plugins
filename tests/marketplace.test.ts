@@ -5,6 +5,7 @@ import { PLUGIN_SCHEMA } from "../src/manifest.ts";
 import {
   cleanupInternalDirs,
   discoverMarketplaces,
+  ensureStore,
   type Installer,
   installEntry,
   listInstalled,
@@ -18,6 +19,9 @@ import {
 import { isSafePackageName, resolvePackages } from "../src/packages.ts";
 import { makeTempDir, writeFile } from "./helpers.ts";
 
+/** A pid that is never alive (above the Linux/macOS pid limits). */
+const DEAD_PID = 2 ** 30;
+
 function writeMarketplace(root: string, doc: unknown): string {
   const file = path.join(root, ".agents", "plugins", "marketplace.json");
   writeFile(file, JSON.stringify(doc));
@@ -28,7 +32,16 @@ function writePlugin(dir: string, name: string): void {
   writeFile(path.join(dir, "plugin.json"), JSON.stringify({ $schema: PLUGIN_SCHEMA, name }));
 }
 
-function fakeInstaller(storeRoot: string, projectDir: string, commit = "abcdef1234567890") {
+const COMMIT_A = "a".repeat(40);
+const COMMIT_B = "b".repeat(40);
+const COMMIT_DEFAULT = "abcdef1234567890".padEnd(40, "0");
+
+function fakeInstaller(
+  storeRoot: string,
+  projectDir: string,
+  commit = COMMIT_DEFAULT,
+  pluginName = "demo"
+) {
   const calls: string[][] = [];
   const installer: Installer = {
     storeRoot,
@@ -38,8 +51,8 @@ function fakeInstaller(storeRoot: string, projectDir: string, commit = "abcdef12
       calls.push(args);
       if (args[0] === "clone") {
         const target = args.at(-1) as string;
-        writePlugin(target, "installed-plugin");
-        writePlugin(path.join(target, "plugins", "demo"), "installed-plugin");
+        writePlugin(target, pluginName);
+        writePlugin(path.join(target, "plugins", "demo"), pluginName);
         return { code: 0, output: "" };
       }
       if (args[0] === "checkout") return { code: 0, output: "" };
@@ -195,11 +208,11 @@ describe("installEntry", () => {
     };
     const result = await installEntry(installer, marketplace, entry);
     expect(result.ok).toBe(true);
-    expect(result.commit).toBe("abcdef1234567890");
+    expect(result.commit).toBe(COMMIT_DEFAULT);
     expect(fs.existsSync(path.join(store, "demo", "plugin.json"))).toBe(true);
     expect(calls.some((args) => args[0] === "clone")).toBe(true);
     const provenance = readProvenance(store, "demo");
-    expect(provenance?.commit).toBe("abcdef1234567890");
+    expect(provenance?.commit).toBe(COMMIT_DEFAULT);
     expect(provenance?.marketplace).toBe("m");
     expect(listInstalled(store)).toEqual(["demo"]);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -220,7 +233,7 @@ describe("installEntry", () => {
           return { code: 0, output: "" };
         }
         if (args[0] === "checkout") return { code: 0, output: "" };
-        return { code: 0, output: "abc\n" };
+        return { code: 0, output: `${COMMIT_A}\n` };
       },
     };
     const marketplace = { root: dir, file: "", name: "m", entries: [], problems: [] };
@@ -317,15 +330,15 @@ describe("updateEntry", () => {
     const dir = makeTempDir();
     const store = path.join(dir, "installed");
     const marketplace = { root: dir, file: "", name: "m", entries: [], problems: [] };
-    const first = fakeInstaller(store, dir, "aaaaaaaaaaaa");
+    const first = fakeInstaller(store, dir, COMMIT_A);
     expect((await installEntry(first.installer, marketplace, entry())).ok).toBe(true);
 
-    const second = fakeInstaller(store, dir, "bbbbbbbbbbbb");
-    const result = await updateEntry(second.installer, marketplace, entry());
+    const second = fakeInstaller(store, dir, COMMIT_B);
+    const result = await updateEntry(second.installer, "demo");
     expect(result.ok).toBe(true);
-    expect(result.previousCommit).toBe("aaaaaaaaaaaa");
-    expect(result.commit).toBe("bbbbbbbbbbbb");
-    expect(readProvenance(store, "demo")?.commit).toBe("bbbbbbbbbbbb");
+    expect(result.previousCommit).toBe(COMMIT_A);
+    expect(result.commit).toBe(COMMIT_B);
+    expect(readProvenance(store, "demo")?.commit).toBe(COMMIT_B);
     expect(fs.existsSync(path.join(store, "demo", "plugin.json"))).toBe(true);
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -334,7 +347,7 @@ describe("updateEntry", () => {
     const dir = makeTempDir();
     const store = path.join(dir, "installed");
     const marketplace = { root: dir, file: "", name: "m", entries: [], problems: [] };
-    const first = fakeInstaller(store, dir, "aaaaaaaaaaaa");
+    const first = fakeInstaller(store, dir, COMMIT_A);
     expect((await installEntry(first.installer, marketplace, entry())).ok).toBe(true);
 
     const broken: Installer = {
@@ -344,11 +357,11 @@ describe("updateEntry", () => {
         return { code: 1, output: "network down" };
       },
     };
-    const result = await updateEntry(broken, marketplace, entry());
+    const result = await updateEntry(broken, "demo");
     expect(result.ok).toBe(false);
     expect(result.message).toContain("network down");
     expect(fs.existsSync(path.join(store, "demo", "plugin.json"))).toBe(true);
-    expect(readProvenance(store, "demo")?.commit).toBe("aaaaaaaaaaaa");
+    expect(readProvenance(store, "demo")?.commit).toBe(COMMIT_A);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -404,7 +417,7 @@ describe("installEntry — containment at copy time", () => {
           return { code: 0, output: "" };
         }
         if (args[0] === "checkout") return { code: 0, output: "" };
-        return { code: 0, output: "abc\n" };
+        return { code: 0, output: `${COMMIT_A}\n` };
       },
     };
     const result = await installEntry(installer, marketplaceStub(dir), {
@@ -434,7 +447,7 @@ describe("installEntry — containment at copy time", () => {
           return { code: 0, output: "" };
         }
         if (args[0] === "checkout") return { code: 0, output: "" };
-        return { code: 0, output: "abc\n" };
+        return { code: 0, output: `${COMMIT_A}\n` };
       },
     };
     const result = await installEntry(installer, marketplaceStub(dir), {
@@ -467,7 +480,7 @@ describe("installEntry — containment at copy time", () => {
     const store = path.join(dir, "installed");
     fs.mkdirSync(store, { recursive: true });
     fs.writeFileSync(path.join(store, ".provenance"), "not a directory");
-    const { installer } = fakeInstaller(store, dir, "abcdef1234567890");
+    const { installer } = fakeInstaller(store, dir, COMMIT_DEFAULT);
     const result = await installEntry(installer, marketplaceStub(dir), {
       name: "demo",
       source: { type: "url", url: "https://github.com/o/r.git" },
@@ -498,13 +511,14 @@ describe("updateEntry — provenance rollback", () => {
             path.join(args.at(-1) as string, "plugin.json"),
             JSON.stringify({
               $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-              name: "old-version",
+              name: "demo",
+              version: "old-version",
             })
           );
           return { code: 0, output: "" };
         }
         if (args[0] === "checkout") return { code: 0, output: "" };
-        return { code: 0, output: "aaaaaaaaaaaa\n" };
+        return { code: 0, output: `${COMMIT_A}\n` };
       },
     };
     expect((await installEntry(first, marketplace, entry)).ok).toBe(true);
@@ -522,21 +536,22 @@ describe("updateEntry — provenance rollback", () => {
             path.join(args.at(-1) as string, "plugin.json"),
             JSON.stringify({
               $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-              name: "new-version",
+              name: "demo",
+              version: "new-version",
             })
           );
           return { code: 0, output: "" };
         }
         if (args[0] === "checkout") return { code: 0, output: "" };
-        return { code: 0, output: "bbbbbbbbbbbb\n" };
+        return { code: 0, output: `${COMMIT_B}\n` };
       },
     };
-    const result = await updateEntry(second, marketplace, entry);
+    const result = await updateEntry(second, "demo");
     expect(result.ok).toBe(false);
     const manifest = JSON.parse(
       fs.readFileSync(path.join(store, "demo", "plugin.json"), "utf8")
-    ) as { name: string };
-    expect(manifest.name).toBe("old-version");
+    ) as { version: string };
+    expect(manifest.version).toBe("old-version");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -572,12 +587,13 @@ describe("listInstalled — internal directories", () => {
     const dir = makeTempDir();
     const store = path.join(dir, "installed");
     writePlugin(path.join(store, "demo"), "demo");
-    writePlugin(path.join(store, "demo.staging-1234"), "staging");
-    writePlugin(path.join(store, "demo.backup-1234"), "backup");
+    writePlugin(path.join(store, `demo.staging-${DEAD_PID}`), "staging");
+    writePlugin(path.join(store, `demo.backup-${DEAD_PID}`), "backup");
+    ensureStore(store);
     expect(listInstalled(store)).toEqual(["demo"]);
     cleanupInternalDirs(store);
-    expect(fs.existsSync(path.join(store, "demo.staging-1234"))).toBe(false);
-    expect(fs.existsSync(path.join(store, "demo.backup-1234"))).toBe(false);
+    expect(fs.existsSync(path.join(store, `demo.staging-${DEAD_PID}`))).toBe(false);
+    expect(fs.existsSync(path.join(store, `demo.backup-${DEAD_PID}`))).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -586,10 +602,11 @@ describe("cleanupInternalDirs — crash recovery", () => {
   test("restores the only working copy from a backup directory", () => {
     const dir = makeTempDir();
     const store = path.join(dir, "installed");
-    writePlugin(path.join(store, "demo.backup-1234"), "demo");
+    writePlugin(path.join(store, `demo.backup-${DEAD_PID}`), "demo");
+    ensureStore(store);
     cleanupInternalDirs(store);
     expect(fs.existsSync(path.join(store, "demo", "plugin.json"))).toBe(true);
-    expect(fs.existsSync(path.join(store, "demo.backup-1234"))).toBe(false);
+    expect(fs.existsSync(path.join(store, `demo.backup-${DEAD_PID}`))).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -606,11 +623,12 @@ describe("uninstallEntry — interrupted update leftovers", () => {
   test("removing a backup-only install prevents resurrection", () => {
     const dir = makeTempDir();
     const store = path.join(dir, "installed");
-    writePlugin(path.join(store, "demo.backup-1234"), "demo");
+    writePlugin(path.join(store, `demo.backup-${DEAD_PID}`), "demo");
+    ensureStore(store);
     const result = uninstallEntry(store, "demo");
     expect(result.ok).toBe(true);
     expect(result.message).toContain("leftovers");
-    expect(fs.existsSync(path.join(store, "demo.backup-1234"))).toBe(false);
+    expect(fs.existsSync(path.join(store, `demo.backup-${DEAD_PID}`))).toBe(false);
     cleanupInternalDirs(store);
     expect(fs.existsSync(path.join(store, "demo"))).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });

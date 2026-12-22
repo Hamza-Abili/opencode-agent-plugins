@@ -7,8 +7,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { collectMcpServers, findWorktreeRoot } from "../discovery.ts";
+import { findWorktreeRoot } from "../discovery.ts";
 import { xdgDataHome } from "../fs.ts";
+import { scopeContext, serverFingerprint } from "../identity.ts";
 import { logger, setLogLevel } from "../log.ts";
 import { cleanupInternalDirs, discoverMarketplaces } from "../marketplace.ts";
 import { mapMcpServer } from "../mcp.ts";
@@ -17,19 +18,15 @@ import { resolvePackages } from "../packages.ts";
 import type { OpenCodeMcpConfig } from "../types.ts";
 import { registerCommands } from "./commands.ts";
 import type { V2Context } from "./host.ts";
-import { currentDiscovery } from "./reload.ts";
+import { bindUnboundSources, currentDiscovery, syncTrust } from "./reload.ts";
 import {
-  applyOptionSeeds,
-  buildAliases,
-  buildCanonicalIds,
+  findApproval,
   isMcpEnabled,
   mcpCanonicalId,
-  normalizeDisabled,
-  normalizePersisted,
-  resolveAlias,
+  resolveDataDir,
   type V2State,
 } from "./state.ts";
-import { loadPersistence, loadSources, persistState } from "./storage.ts";
+import { loadSources, persistSources } from "./storage.ts";
 import { trace } from "./trace.ts";
 
 async function registerSkills(ctx: V2Context, state: V2State): Promise<void> {
@@ -88,48 +85,74 @@ async function registerMcp(ctx: V2Context, state: V2State): Promise<void> {
     return;
   }
 
-  const servers = collectMcpServers(state.discovery.plugins, state.options.prefix);
   await mcpCtx.transform((editor) => {
     try {
-      // Transforms replay onto a fresh registry: rebuild the tracking list so
-      // repeated reloads never accumulate duplicates.
+      // Transforms replay onto a fresh registry on every reload: read the
+      // CURRENT server views (never a startup snapshot) and rebuild the
+      // tracking list so reloads neither go stale nor accumulate duplicates.
       state.registeredMcp = [];
-      for (const entry of servers) {
+      // Enabled servers register first, so a disabled same-named server
+      // (for example a project lookalike) cannot displace a trusted one.
+      const ordered = [...state.servers].sort(
+        (a, b) =>
+          Number(isMcpEnabled(state, b.canonical)) - Number(isMcpEnabled(state, a.canonical))
+      );
+      for (const view of ordered) {
         try {
-          const dataDir = path.join(state.dataRoot, entry.slug);
-          ensureDir(dataDir);
-          const mapped = mapMcpServer(entry.server, entry.pluginRoot, dataDir);
+          let enabled = isMcpEnabled(state, view.canonical);
+          if (enabled && view.status === "enabled") {
+            // Re-check the fingerprint at registration time: files may have
+            // changed since discovery (rug-pull window).
+            const now = serverFingerprint(view.plugin, view.server);
+            if (now !== view.fingerprint) {
+              view.fingerprint = now;
+              view.status = "changed";
+              state.enabledMcp.delete(view.canonical);
+              enabled = false;
+              logger.warn(
+                `mcp server ${JSON.stringify(view.display)} changed since it was approved — registered disabled; run /ap enable ${view.canonical} to re-approve`
+              );
+            }
+          }
+          const claimLegacy =
+            enabled && view.status === "enabled" && findApproval(state, view)?.migrated === true;
+          const dataDir = resolveDataDir(state.dataRoot, view.slug, view.source, claimLegacy);
+          if (enabled) ensureDir(dataDir);
+          const mapped = mapMcpServer(view.server, view.plugin.root, dataDir, {
+            createDataDirs: enabled,
+          });
           if ("error" in mapped) {
             logger.warn(
-              `mcp server ${JSON.stringify(entry.name)} from ${JSON.stringify(entry.slug)} skipped: ${mapped.error}`
+              `mcp server ${JSON.stringify(view.display)} from ${JSON.stringify(view.slug)} skipped: ${mapped.error}`
             );
             continue;
           }
-          if (editor.get(entry.name) !== undefined) {
+          if (editor.get(view.display) !== undefined) {
             logger.warn(
-              `mcp server ${JSON.stringify(entry.name)} from ${JSON.stringify(entry.slug)} collides with an existing server — user/earlier registration wins`
+              `mcp server ${JSON.stringify(view.display)} from ${view.source.key} collides with an existing server — user/earlier registration wins`
             );
             continue;
           }
-          const canonical = mcpCanonicalId(entry.slug, entry.server.name);
-          const short = entry.server.name;
-          const enabled = isMcpEnabled(state, canonical);
-          trace("mcp:entry", { name: entry.name, canonical, enabled });
+          trace("mcp:entry", { name: view.display, canonical: view.canonical, enabled });
           // The v2 transform contract disables servers with `disabled: true`;
           // `enabled` belongs to the v1 config shape only.
           const config: OpenCodeMcpConfig & { disabled: boolean } = {
             ...mapped.config,
             disabled: !enabled,
           };
-          editor.set(entry.name, config);
-          state.registeredMcp.push({ display: entry.name, canonical, short });
-          logger.debug(`registered mcp server ${entry.name} (enabled: ${enabled})`);
+          editor.set(view.display, config);
+          state.registeredMcp.push({
+            display: view.display,
+            canonical: view.canonical,
+            short: view.short,
+          });
+          logger.debug(`registered mcp server ${view.display} (enabled: ${enabled})`);
         } catch (error) {
           trace("mcp:error", {
-            name: entry.name,
+            name: view.display,
             error: error instanceof Error ? error.message : "unknown",
           });
-          logger.warn(`mcp server ${entry.name} failed to register: ${String(error)}`);
+          logger.warn(`mcp server ${view.display} failed to register: ${String(error)}`);
         }
       }
     } catch (error) {
@@ -140,7 +163,7 @@ async function registerMcp(ctx: V2Context, state: V2State): Promise<void> {
 
 function ensureDir(dir: string): void {
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch (error) {
     logger.warn(`cannot create plugin data directory ${dir}: ${String(error)}`);
   }
@@ -155,7 +178,12 @@ export async function createV2App(ctx: V2Context): Promise<V2App> {
   const options = parseOptions(ctx.options, directory);
   setLogLevel(options.logLevel);
 
-  cleanupInternalDirs(options.installRoot);
+  // Housekeeping only: a failure here must never stop the plugin loading.
+  try {
+    cleanupInternalDirs(options.installRoot);
+  } catch (error) {
+    logger.warn(`install store cleanup failed: ${String(error)}`);
+  }
   const sources = await loadSources(ctx);
   const packages = resolvePackages(options.packages, directory);
   const marketplaceDiscovery = options.marketplaces
@@ -171,9 +199,13 @@ export async function createV2App(ctx: V2Context): Promise<V2App> {
     options,
     directory,
     discovery: { plugins: [], rejected: [] },
+    scope: scopeContext(directory, options.installRoot),
+    servers: [],
     enabledMcp: new Set<string>(),
-    persistedEnabled: new Set<string>(),
-    persistedDisabled: new Set<string>(),
+    approvals: [],
+    denials: [],
+    legacyEnabled: new Set<string>(),
+    legacyDisabled: new Set<string>(),
     registeredMcp: [],
     aliases: new Map(),
     canonicalIds: new Set<string>(),
@@ -183,39 +215,9 @@ export async function createV2App(ctx: V2Context): Promise<V2App> {
     marketplaceProblems: marketplaceDiscovery.problems,
     packages,
   };
+  if (bindUnboundSources(state)) await persistSources(ctx, state);
   state.discovery = currentDiscovery(state);
-  state.aliases = buildAliases(state.discovery);
-  state.canonicalIds = buildCanonicalIds(state.discovery);
-  const persistence = await loadPersistence(ctx);
-  if (persistence.legacy) {
-    // Pre-1.2 wrote option seeds into the enabled set. Remove entries that
-    // match the current seed so removing the option disables them again.
-    // Legacy storage holds the raw option names (not canonical ids): drop
-    // every entry that is an option seed or resolves to one.
-    const seedCanonicals = new Set(
-      options.enabledMcp
-        .map((raw) => resolveAlias(state.aliases, raw))
-        .filter((canonical): canonical is string => canonical !== null)
-    );
-    for (const raw of [...persistence.enabled]) {
-      const canonical = resolveAlias(state.aliases, raw) ?? raw;
-      if (options.enabledMcp.includes(raw) || seedCanonicals.has(canonical)) {
-        persistence.enabled.delete(raw);
-      }
-    }
-  }
-  state.persistedEnabled = normalizePersisted(
-    persistence.enabled,
-    state.aliases,
-    state.canonicalIds
-  );
-  state.persistedDisabled = normalizeDisabled(
-    persistence.disabled,
-    state.aliases,
-    state.canonicalIds
-  );
-  applyOptionSeeds(state, options.enabledMcp);
-  if (persistence.legacy && persistence.available) await persistState(ctx, state);
+  await syncTrust(ctx, state);
   trace("discovery", {
     plugins: state.discovery.plugins.map((plugin) => ({
       slug: plugin.slug,
@@ -226,7 +228,7 @@ export async function createV2App(ctx: V2Context): Promise<V2App> {
   });
 
   logger.info(
-    `loaded (host ${ctx.app?.version ?? "unknown"}); ${options.directories.length} scan directories, ${sources.length} installed source(s), ${packages.length} package(s), ${state.marketplaces.length} marketplace(s)`
+    `loaded (host ${ctx.app?.version ?? "unknown"}); ${options.directories.length} scan directories, ${state.sources.length} installed source(s), ${packages.length} package(s), ${state.marketplaces.length} marketplace(s)`
   );
 
   for (const plugin of state.discovery.plugins) {
@@ -236,6 +238,18 @@ export async function createV2App(ctx: V2Context): Promise<V2App> {
     for (const problem of plugin.problems) {
       if (problem.level === "error") logger.error(`${plugin.slug}: ${problem.message}`);
       else logger.warn(`${plugin.slug}: ${problem.message}`);
+    }
+  }
+  for (const view of state.servers) {
+    if (view.conflicts.length > 0) {
+      logger.warn(
+        `plugin name ${JSON.stringify(view.slug)} is declared by more than one source; ${view.source.key} is tracked as ${view.canonical} and never inherits another source's approval`
+      );
+    }
+    if (view.status === "changed") {
+      logger.warn(
+        `mcp server ${view.canonical} changed since it was approved — disabled until /ap enable ${view.canonical}`
+      );
     }
   }
   for (const entry of state.discovery.rejected) {

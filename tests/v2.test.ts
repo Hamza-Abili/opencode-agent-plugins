@@ -5,6 +5,24 @@ import { PLUGIN_SCHEMA } from "../src/manifest.ts";
 import { createV2App, mcpCanonicalId } from "../src/v2.ts";
 import { createFakeContext, FIXTURES, makeTempDir, writeFile } from "./helpers.ts";
 
+interface StoredState {
+  version: number;
+  approvals: { source: string; server: string; slug: string; fingerprint: string }[];
+  denials: { source: string; server: string }[];
+  legacy: { enabled: string[]; disabled: string[] };
+}
+
+function stored(fake: ReturnType<typeof createFakeContext>): StoredState {
+  return fake.storage.get("mcp-state") as StoredState;
+}
+
+/** `<slug>::<server>` of every stored approval. */
+function approved(fake: ReturnType<typeof createFakeContext>): string[] {
+  return (stored(fake)?.approvals ?? []).map((approval) => `${approval.slug}::${approval.server}`);
+}
+
+const VALID_FULL_SOURCE = `user:${fs.realpathSync(path.join(FIXTURES, "valid-full"))}`;
+
 async function startApp(options: unknown = {}, directory = "/tmp/ocap-fake-project") {
   const fake = createFakeContext(directory, {
     directories: [FIXTURES],
@@ -22,7 +40,9 @@ describe("createV2App — skill registration", () => {
     const greeting = fake.skills.get("greeting");
     expect(greeting?.description).toBe("Formats a friendly greeting for a given name");
     expect(greeting?.path.endsWith(`${path.sep}greeting${path.sep}SKILL.md`)).toBe(true);
-    expect(greeting?.content).toContain("name: greeting");
+    // Same shape as native skills: the body after the frontmatter block.
+    expect(greeting?.content).not.toContain("name: greeting");
+    expect(greeting?.content.trim().length).toBeGreaterThan(0);
     app.dispose();
   });
 
@@ -129,16 +149,13 @@ describe("createV2App — MCP registration", () => {
     await first.fake.commands
       .find((command) => command.name === "ap")
       ?.execute({ sessionID: "s", prompt: { text: "enable local-tools" } });
-    const stored = first.fake.storage.get("mcp-state") as {
-      enabled: string[];
-      disabled: string[];
-    };
-    expect(stored.enabled).toEqual([mcpCanonicalId("demo-tools", "local-tools")]);
+    expect(approved(first.fake)).toEqual([mcpCanonicalId("demo-tools", "local-tools")]);
+    const saved = stored(first.fake);
     first.app.dispose();
 
-    // New app with prefix on and the stored canonical id: same server stays enabled.
+    // New app with prefix on and the stored approval: same server stays enabled.
     const fake = createFakeContext("/tmp/x", { directories: [FIXTURES], prefix: true });
-    fake.storage.set("mcp-state", { version: 2, enabled: stored.enabled, disabled: [] });
+    fake.storage.set("mcp-state", saved);
     const app = await createV2App(fake.ctx);
     const local = fake.mcp.get("demo-tools-local-tools") as { disabled?: boolean };
     expect(local?.disabled).toBe(false);
@@ -173,11 +190,16 @@ describe("createV2App — /ap commands", () => {
     const { fake, app } = await startApp();
     const text = await run(fake, "enable local-tools");
     expect(text).toContain('"local-tools" enabled');
-    expect(fake.storage.get("mcp-state")).toEqual({
-      version: 2,
-      enabled: [mcpCanonicalId("demo-tools", "local-tools")],
-      disabled: [],
+    const state = stored(fake);
+    expect(state.version).toBe(3);
+    expect(state.approvals).toHaveLength(1);
+    expect(state.approvals[0]).toMatchObject({
+      source: VALID_FULL_SOURCE,
+      server: "local-tools",
+      slug: "demo-tools",
     });
+    expect(state.approvals[0].fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(state.denials).toEqual([]);
     // one reconcile at startup + one after the toggle
     expect(fake.mcpReloads()).toBe(2);
     const local = fake.mcp.get("local-tools") as { disabled?: boolean };
@@ -205,11 +227,8 @@ describe("createV2App — /ap commands", () => {
     const { fake, app } = await startApp({ enabledMcp: ["local-tools"] });
     const text = await run(fake, "disable local-tools");
     expect(text).toContain('"local-tools" disabled');
-    expect(fake.storage.get("mcp-state")).toEqual({
-      version: 2,
-      enabled: [],
-      disabled: [mcpCanonicalId("demo-tools", "local-tools")],
-    });
+    expect(stored(fake).approvals).toEqual([]);
+    expect(stored(fake).denials).toEqual([{ source: VALID_FULL_SOURCE, server: "local-tools" }]);
     app.dispose();
   });
 
@@ -284,8 +303,10 @@ describe("createV2App — marketplace and packages", () => {
     const text = fake.synthetic.at(-1) ?? "";
     expect(text).toContain("Installed local-plugin");
     expect(fake.skills.has("helper")).toBe(true);
-    const sources = fake.storage.get("sources") as string[];
-    expect(sources).toEqual([fs.realpathSync(pluginDir)]);
+    // A project catalog's local entry is bound to that project, never global.
+    expect(fake.storage.get("sources")).toEqual([
+      { path: fs.realpathSync(pluginDir), scope: "project", project: fs.realpathSync(project) },
+    ]);
     app.dispose();
     fs.rmSync(project, { recursive: true, force: true });
   });
@@ -343,11 +364,8 @@ describe("createV2App — round-3 regressions", () => {
     expect(text).toContain('"local-tools" disabled');
     const local = fake.mcp.get("local-tools") as { disabled?: boolean };
     expect(local?.disabled).toBe(true);
-    expect(fake.storage.get("mcp-state")).toEqual({
-      version: 2,
-      enabled: [],
-      disabled: [mcpCanonicalId("demo-tools", "local-tools")],
-    });
+    expect(stored(fake).approvals).toEqual([]);
+    expect(stored(fake).denials).toEqual([{ source: VALID_FULL_SOURCE, server: "local-tools" }]);
     app.dispose();
   });
 
@@ -359,11 +377,8 @@ describe("createV2App — round-3 regressions", () => {
     await run(fake, "reload");
     const after = fake.mcp.get("demo-tools-local-tools") as { disabled?: boolean };
     expect(after?.disabled).toBe(true);
-    expect(fake.storage.get("mcp-state")).toEqual({
-      version: 2,
-      enabled: [],
-      disabled: [mcpCanonicalId("demo-tools", "local-tools")],
-    });
+    expect(stored(fake).approvals).toEqual([]);
+    expect(stored(fake).denials).toEqual([{ source: VALID_FULL_SOURCE, server: "local-tools" }]);
     app.dispose();
   });
 
@@ -435,7 +450,9 @@ describe("createV2App — round-4 regressions", () => {
     );
     const { fake, app } = await startApp({}, project);
     await run(fake, "install friendly");
-    expect(fake.storage.get("sources")).toContain(fs.realpathSync(pkg));
+    expect(fake.storage.get("sources")).toEqual([
+      { path: fs.realpathSync(pkg), scope: "project", project: fs.realpathSync(project) },
+    ]);
     const text = await run(fake, "uninstall friendly");
     expect(text).toContain("Unregistered friendly");
     expect(fake.storage.get("sources")).toEqual([]);
@@ -597,15 +614,12 @@ describe("createV2App — enabledMcp semantics", () => {
   test("/ap enable persists and survives without the option", async () => {
     const first = await startApp();
     await run(first.fake, "enable local-tools");
-    const stored = first.fake.storage.get("mcp-state") as {
-      enabled: string[];
-      disabled: string[];
-    };
-    expect(stored.enabled).toEqual([mcpCanonicalId("demo-tools", "local-tools")]);
+    expect(approved(first.fake)).toEqual([mcpCanonicalId("demo-tools", "local-tools")]);
+    const saved = stored(first.fake);
     first.app.dispose();
 
     const fake = createFakeContext("/tmp/x", { directories: [FIXTURES] });
-    fake.storage.set("mcp-state", { version: 2, enabled: stored.enabled, disabled: [] });
+    fake.storage.set("mcp-state", saved);
     const app = await createV2App(fake.ctx);
     expect((fake.mcp.get("local-tools") as { disabled?: boolean }).disabled).toBe(false);
     app.dispose();
@@ -614,15 +628,17 @@ describe("createV2App — enabledMcp semantics", () => {
   test("/ap disable overrides the option across restarts", async () => {
     const first = await startApp({ enabledMcp: ["local-tools"] });
     await run(first.fake, "disable local-tools");
-    const disabled = (first.fake.storage.get("mcp-state") as { disabled: string[] }).disabled;
-    expect(disabled).toEqual([mcpCanonicalId("demo-tools", "local-tools")]);
+    expect(stored(first.fake).denials).toEqual([
+      { source: VALID_FULL_SOURCE, server: "local-tools" },
+    ]);
+    const saved = stored(first.fake);
     first.app.dispose();
 
     const fake = createFakeContext("/tmp/x", {
       directories: [FIXTURES],
       enabledMcp: ["local-tools"],
     });
-    fake.storage.set("mcp-state", { version: 2, enabled: [], disabled });
+    fake.storage.set("mcp-state", saved);
     const app = await createV2App(fake.ctx);
     expect((fake.mcp.get("local-tools") as { disabled?: boolean }).disabled).toBe(true);
     app.dispose();
@@ -644,7 +660,8 @@ describe("createV2App — persistence migration and degraded storage", () => {
     fake.storage.set("enabled-mcp", ["local-tools"]);
     const app = await createV2App(fake.ctx);
     expect((fake.mcp.get("local-tools") as { disabled?: boolean }).disabled).toBe(false);
-    expect((fake.storage.get("mcp-state") as { enabled: string[] }).enabled).toEqual([]);
+    expect(stored(fake).approvals).toEqual([]);
+    expect(stored(fake).legacy.enabled).toEqual([]);
     app.dispose();
 
     const next = createFakeContext("/tmp/x", { directories: [FIXTURES] });

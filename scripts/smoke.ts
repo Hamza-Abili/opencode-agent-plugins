@@ -4,7 +4,9 @@
  * Runs the plugin in an isolated HOME/XDG environment, starts the managed
  * service, and asserts the two contracts that matter:
  *   1. a portable Agent Plugin's skill is registered in the real skill list;
- *   2. its MCP server is registered but reports status "disabled" (trust-first).
+ *   2. its MCP server is registered but reports status "disabled" (trust-first);
+ *   3. an Agent Plugins 1.1.0 package (with per-server `extensions`) loads;
+ *   4. skill content is the body after the frontmatter, like native skills.
  *
  * Usage:
  *   bun run smoke                 # uses `opencode` from PATH
@@ -89,6 +91,35 @@ fs.writeFileSync(
   })
 );
 
+// Agent Plugins 1.1.0 package with a per-server extension object.
+const plugin11 = path.join(root, "plugins", "spec-eleven");
+fs.mkdirSync(path.join(plugin11, "skills", "eleven-skill"), { recursive: true });
+fs.writeFileSync(
+  path.join(plugin11, "plugin.json"),
+  JSON.stringify({
+    $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+    name: "spec-eleven",
+    displayName: "Spec 1.1.0",
+  })
+);
+fs.writeFileSync(
+  path.join(plugin11, "skills", "eleven-skill", "SKILL.md"),
+  "---\nname: eleven-skill\ndescription: Skill from a 1.1.0 plugin\n---\n\nEleven.\n"
+);
+fs.writeFileSync(
+  path.join(plugin11, "mcp.json"),
+  JSON.stringify({
+    $schema: "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+    mcpServers: {
+      "eleven-remote": {
+        type: "streamable-http",
+        url: "https://example.com/mcp?tenant=smoke",
+        extensions: { "com.example.smoke": { note: "ignored" } },
+      },
+    },
+  })
+);
+
 fs.mkdirSync(path.join(env.XDG_CONFIG_HOME as string, "opencode"), { recursive: true });
 fs.writeFileSync(
   path.join(env.XDG_CONFIG_HOME as string, "opencode", "opencode.json"),
@@ -128,11 +159,25 @@ function waitFor<T>(label: string, probe: () => T | undefined, timeoutMs = 30_00
 }
 
 // --- assertion 1: skill registered ---------------------------------------
-const skills = waitFor("the demo skill", () => {
-  const data = (api("/api/skill") as { data: { name: string }[] }).data;
-  return data.some((skill) => skill.name === "demo-skill") ? data : undefined;
-}) as { name: string }[];
+const skills = waitFor("the demo skills", () => {
+  const data = (api("/api/skill") as { data: { name: string; content?: string }[] }).data;
+  return data.some((skill) => skill.name === "demo-skill") &&
+    data.some((skill) => skill.name === "eleven-skill")
+    ? data
+    : undefined;
+}) as { name: string; content?: string }[];
 console.log(`PASS skills: ${skills.map((skill) => skill.name).join(", ")}`);
+
+// --- assertion 4: native-shaped skill content ----------------------------
+const demo = skills.find((skill) => skill.name === "demo-skill");
+if (typeof demo?.content === "string") {
+  if (demo.content.includes("name: demo-skill") || !demo.content.includes("Say hello.")) {
+    fail(`skill content should be the body only, got ${JSON.stringify(demo.content)}`);
+  }
+  console.log("PASS skill content: frontmatter stripped");
+} else {
+  console.log("SKIP skill content: host does not expose skill content in /api/skill");
+}
 
 // --- assertion 2: MCP registered and disabled ----------------------------
 const servers = waitFor("the demo MCP server", () => {
@@ -144,5 +189,15 @@ if (server?.status?.status !== "disabled") {
   fail(`expected smoke-remote status "disabled", got ${JSON.stringify(server?.status)}`);
 }
 console.log(`PASS mcp: smoke-remote status=${server.status.status}`);
+
+// --- assertion 3: 1.1.0 package MCP registered and disabled --------------
+const eleven = waitFor("the 1.1.0 MCP server", () => {
+  const data = (api("/api/mcp") as { data: { name: string; status?: { status?: string } }[] }).data;
+  return data.find((candidate) => candidate.name === "eleven-remote");
+});
+if (eleven.status?.status !== "disabled") {
+  fail(`expected eleven-remote status "disabled", got ${JSON.stringify(eleven.status)}`);
+}
+console.log(`PASS mcp (1.1.0): eleven-remote status=${eleven.status.status}`);
 
 console.log(`PASS live smoke against ${OPENCODE}`);

@@ -87,21 +87,63 @@ export function listEntries(dir: string): DirEntry[] | null {
   return entries;
 }
 
-/** Read a text file, or null on any failure. */
-export function readText(p: string): string | null {
+/** Default cap for JSON documents (plugin.json, mcp.json, marketplace.json). */
+export const MAX_JSON_BYTES = 1024 * 1024;
+/** Default cap for one SKILL.md. */
+export const MAX_SKILL_BYTES = 256 * 1024;
+
+/**
+ * Read a regular text file of at most `maxBytes`. The size is checked on the
+ * open descriptor before reading, so a hostile multi-GB file (or a FIFO) can
+ * never stall or exhaust the host.
+ */
+export function readTextLimited(p: string, maxBytes: number): { text: string } | { error: string } {
+  let fd: number;
   try {
-    return fs.readFileSync(p, "utf8");
+    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   } catch {
-    return null;
+    return { error: `cannot read ${p}` };
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return { error: "not a regular file" };
+    if (stat.size > maxBytes) return { error: `file exceeds the ${maxBytes}-byte limit` };
+    const buffer = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < stat.size) {
+      const read = fs.readSync(fd, buffer, offset, stat.size - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    return { text: buffer.subarray(0, offset).toString("utf8") };
+  } catch {
+    return { error: `cannot read ${p}` };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // already closed
+    }
   }
 }
 
+/** Read a text file (capped at `maxBytes`), or null on any failure. */
+export function readText(p: string, maxBytes = MAX_JSON_BYTES): string | null {
+  const result = readTextLimited(p, maxBytes);
+  return "text" in result ? result.text : null;
+}
+
 /** Strict JSON parse of a file. Returns `value` or a failure description. */
-export function readJSON(p: string): { value?: unknown; error?: string } {
-  const text = readText(p);
-  if (text === null) return { error: `cannot read ${p}` };
+export function readJSON(
+  p: string,
+  maxBytes = MAX_JSON_BYTES
+): { value?: unknown; error?: string } {
+  const result = readTextLimited(p, maxBytes);
+  if ("error" in result) {
+    return { error: result.error.startsWith("cannot read") ? `cannot read ${p}` : result.error };
+  }
   try {
-    return { value: JSON.parse(text) };
+    return { value: JSON.parse(result.text) };
   } catch {
     // Never echo parser output: a file outside the package boundary must not
     // leak its contents through an error string.

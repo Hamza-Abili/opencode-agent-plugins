@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -59,8 +60,9 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::warning::NPM_TOKEN secret is not set - skipping npm publish"
-            exit 0
+            # A release without a package is not a release: fail loudly.
+            echo "::error::NPM_TOKEN secret is not set - cannot publish to npm"
+            exit 1
           fi
           version=$(npm pkg get version | tr -d '"')
           name=$(npm pkg get name | tr -d '"')
@@ -68,4 +70,4 @@ jobs:
             echo "::notice::$version is already published - skipping npm publish"
             exit 0
           fi
-          npm publish --ignore-scripts --access public
+          npm publish --ignore-scripts --access public --provenance

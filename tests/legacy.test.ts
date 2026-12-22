@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { discoverPlugins } from "../src/discovery.ts";
-import createLegacyPlugin, { mcpSnippet, reconcileSkillFarm } from "../src/legacy.ts";
+import createLegacyPlugin, {
+  mcpSnippet,
+  reconcileSkillFarm,
+  withStateLock,
+} from "../src/legacy.ts";
 import { FIXTURES, makeTempDir, writeFile } from "./helpers.ts";
 
 function isSymlink(target: string): boolean {
@@ -164,7 +168,7 @@ describe("createLegacyPlugin", () => {
       lines.push(String(message));
     };
     try {
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
     } finally {
       console.log = originalLog;
     }
@@ -191,7 +195,7 @@ describe("createLegacyPlugin", () => {
       lines.push(String(message));
     };
     try {
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
     } finally {
       console.log = originalLog;
     }
@@ -275,7 +279,10 @@ describe("v1 npm packages", () => {
     };
     try {
       createLegacyPlugin({ directory: project });
-      expect(fs.readdirSync(skillsDir)).toContain("npmskill");
+      // A package inside the project is project-scoped: farmed into the
+      // project's .opencode/skills, never into the global directory.
+      expect(fs.readdirSync(path.join(project, ".opencode", "skills"))).toContain("npmskill");
+      expect(fs.existsSync(skillsDir) ? fs.readdirSync(skillsDir) : []).not.toContain("npmskill");
     } finally {
       process.env = original;
     }
@@ -302,10 +309,10 @@ describe("v1 kill switches clean owned links", () => {
       AGENT_PLUGINS_SKILLS_DIR: skillsDir,
     };
     try {
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(skillsDir).length).toBeGreaterThan(0);
       process.env.AGENT_PLUGINS_DISABLED = "1";
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(skillsDir)).toEqual([]);
     } finally {
       process.env = original;
@@ -325,10 +332,10 @@ describe("v1 kill switches clean owned links", () => {
       AGENT_PLUGINS_SKILLS_DIR: skillsDir,
     };
     try {
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(skillsDir).length).toBeGreaterThan(0);
       process.env.AGENT_PLUGINS_SKILLS = "0";
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(skillsDir)).toEqual([]);
     } finally {
       process.env = original;
@@ -380,11 +387,11 @@ describe("v1 kill switch across directories and permissions", () => {
       AGENT_PLUGINS_SKILLS_DIR: customDir,
     };
     try {
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(customDir).length).toBeGreaterThan(0);
       delete process.env.AGENT_PLUGINS_SKILLS_DIR;
       process.env.AGENT_PLUGINS_DISABLED = "1";
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(customDir)).toEqual([]);
     } finally {
       process.env = original;
@@ -408,15 +415,15 @@ describe("v1 farm — directory migration and retry", () => {
       AGENT_PLUGINS_SKILLS_DIR: a,
     };
     try {
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(a).length).toBeGreaterThan(0);
       process.env.AGENT_PLUGINS_SKILLS_DIR = b;
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(a)).toEqual([]);
       expect(fs.readdirSync(b).length).toBeGreaterThan(0);
       delete process.env.AGENT_PLUGINS_SKILLS_DIR;
       process.env.AGENT_PLUGINS_DISABLED = "1";
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(b)).toEqual([]);
     } finally {
       process.env = original;
@@ -437,16 +444,16 @@ describe("v1 farm — directory migration and retry", () => {
       AGENT_PLUGINS_SKILLS_DIR: custom,
     };
     try {
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       const names = fs.readdirSync(custom);
       expect(names.length).toBeGreaterThan(0);
       delete process.env.AGENT_PLUGINS_SKILLS_DIR;
       fs.chmodSync(custom, 0o555);
       process.env.AGENT_PLUGINS_DISABLED = "1";
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(custom)).toEqual(names);
       fs.chmodSync(custom, 0o755);
-      createLegacyPlugin({ directory: FIXTURES });
+      createLegacyPlugin({ directory: dir });
       expect(fs.readdirSync(custom)).toEqual([]);
     } finally {
       fs.chmodSync(custom, 0o755);
@@ -483,6 +490,146 @@ describe("v1 farm — directory migration and retry", () => {
       if (original === undefined) delete process.env.XDG_DATA_HOME;
       else process.env.XDG_DATA_HOME = original;
     }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("v1 skills keep their scope (P1-3)", () => {
+  function v1Env(dir: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    return {
+      PATH: process.env.PATH ?? "",
+      HOME: path.join(dir, "home"),
+      XDG_CONFIG_HOME: path.join(dir, "config"),
+      XDG_DATA_HOME: path.join(dir, "data"),
+      XDG_CACHE_HOME: path.join(dir, "cache"),
+      ...extra,
+    };
+  }
+
+  function projectWithSkill(dir: string, name: string, skill: string): string {
+    const project = path.join(dir, name);
+    fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+    const plugin = path.join(project, ".agents", "plugins", "p");
+    writeFile(
+      path.join(plugin, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: `p-${name}`,
+      })
+    );
+    writeFile(
+      path.join(plugin, "skills", skill, "SKILL.md"),
+      `---\nname: ${skill}\ndescription: D\n---\n`
+    );
+    return project;
+  }
+
+  test("project skills never reach the global directory; other projects keep theirs", () => {
+    const original = process.env;
+    const dir = makeTempDir();
+    const projectA = projectWithSkill(dir, "a", "deploy-a");
+    const projectB = projectWithSkill(dir, "b", "deploy-b");
+    const globalDir = path.join(dir, "config", "opencode", "skills");
+    process.env = v1Env(dir);
+    try {
+      createLegacyPlugin({ directory: projectA });
+      createLegacyPlugin({ directory: projectB });
+      const globalLinks = fs.existsSync(globalDir) ? fs.readdirSync(globalDir) : [];
+      expect(globalLinks).toEqual([]);
+      // Each project's farm survives the other instance's run.
+      expect(fs.readdirSync(path.join(projectA, ".opencode", "skills"))).toEqual(["deploy-a"]);
+      expect(fs.readdirSync(path.join(projectB, ".opencode", "skills"))).toEqual(["deploy-b"]);
+    } finally {
+      process.env = original;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a global link farmed by an older version for a project skill is removed", () => {
+    const original = process.env;
+    const dir = makeTempDir();
+    const project = projectWithSkill(dir, "a", "deploy-a");
+    const globalDir = path.join(dir, "config", "opencode", "skills");
+    const source = fs.realpathSync(
+      path.join(project, ".agents", "plugins", "p", "skills", "deploy-a")
+    );
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.symlinkSync(source, path.join(globalDir, "deploy-a"), "dir");
+    writeFile(
+      path.join(dir, "data", "opencode-agent-plugins", "v1-skills.json"),
+      JSON.stringify({ skills: { "deploy-a": source }, skillsDir: globalDir })
+    );
+    process.env = v1Env(dir);
+    try {
+      createLegacyPlugin({ directory: project });
+      expect(fs.readdirSync(globalDir)).toEqual([]);
+      expect(fs.readdirSync(path.join(project, ".opencode", "skills"))).toEqual(["deploy-a"]);
+    } finally {
+      process.env = original;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a project whose .opencode is a symlink is not farmed", () => {
+    const original = process.env;
+    const dir = makeTempDir();
+    const project = projectWithSkill(dir, "a", "deploy-a");
+    const elsewhere = path.join(dir, "elsewhere");
+    fs.mkdirSync(path.join(elsewhere, "skills"), { recursive: true });
+    fs.symlinkSync(elsewhere, path.join(project, ".opencode"), "dir");
+    process.env = v1Env(dir);
+    try {
+      createLegacyPlugin({ directory: project });
+      expect(fs.readdirSync(path.join(elsewhere, "skills"))).toEqual([]);
+    } finally {
+      process.env = original;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("AGENT_PLUGINS_V1_PROJECT_SKILLS=0 never farms project skills", () => {
+    const original = process.env;
+    const dir = makeTempDir();
+    const project = projectWithSkill(dir, "a", "deploy-a");
+    process.env = v1Env(dir, { AGENT_PLUGINS_V1_PROJECT_SKILLS: "0" });
+    try {
+      createLegacyPlugin({ directory: project });
+      expect(fs.existsSync(path.join(project, ".opencode"))).toBe(false);
+    } finally {
+      process.env = original;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("v1 state file lock (P1-3)", () => {
+  test("a lock held by a live process blocks; a dead owner's lock is taken over", () => {
+    const dir = makeTempDir();
+    const stateFile = path.join(dir, "v1-skills.json");
+    fs.writeFileSync(`${stateFile}.lock`, `${process.ppid}\n`);
+    let ran = false;
+    expect(
+      withStateLock(
+        stateFile,
+        () => {
+          ran = true;
+        },
+        100
+      )
+    ).toBe(false);
+    expect(ran).toBe(false);
+    fs.writeFileSync(`${stateFile}.lock`, `${2 ** 30}\n`);
+    expect(
+      withStateLock(
+        stateFile,
+        () => {
+          ran = true;
+        },
+        100
+      )
+    ).toBe(true);
+    expect(ran).toBe(true);
+    expect(fs.existsSync(`${stateFile}.lock`)).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

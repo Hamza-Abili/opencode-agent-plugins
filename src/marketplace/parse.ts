@@ -7,6 +7,7 @@
  */
 
 import path from "node:path";
+import { isFilesystemRoot } from "../discovery.ts";
 import { isInside, pathExists, readJSON, realpathOrNull } from "../fs.ts";
 import { logger } from "../log.ts";
 import type { Problem } from "../types.ts";
@@ -28,20 +29,39 @@ import {
 import { ENTRY_NAME_PATTERN, isRecord, lstatOrNull, statSyncOrNull } from "./util.ts";
 
 export function marketplaceFiles(projectRoot: string, worktreeRoot: string): string[] {
-  const files: string[] = [];
-  let current = projectRoot;
+  return marketplaceCandidates(projectRoot, worktreeRoot).map((candidate) => candidate.file);
+}
+
+function marketplaceCandidates(
+  projectRoot: string,
+  worktreeRoot: string
+): { file: string; scope: "project" | "user" }[] {
+  const files: { file: string; scope: "project" | "user" }[] = [];
+  let current = path.resolve(projectRoot);
+  const stop = path.resolve(worktreeRoot);
   for (;;) {
-    files.push(path.join(current, ".agents", "plugins", "marketplace.json"));
-    if (current === worktreeRoot) break;
+    // The filesystem root is never a project catalog location.
+    if (!isFilesystemRoot(current)) {
+      files.push({
+        file: path.join(current, ".agents", "plugins", "marketplace.json"),
+        scope: "project",
+      });
+    }
+    if (current === stop) break;
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
   }
   const home = process.env.HOME ?? "";
-  if (home !== "") files.push(path.join(home, ".agents", "plugins", "marketplace.json"));
+  if (home !== "")
+    files.push({ file: path.join(home, ".agents", "plugins", "marketplace.json"), scope: "user" });
   const xdgData =
     process.env.XDG_DATA_HOME || (home !== "" ? path.join(home, ".local", "share") : "");
-  if (xdgData !== "") files.push(path.join(xdgData, "agents", "plugins", "marketplace.json"));
+  if (xdgData !== "")
+    files.push({
+      file: path.join(xdgData, "agents", "plugins", "marketplace.json"),
+      scope: "user",
+    });
   return files;
 }
 
@@ -56,16 +76,26 @@ export function discoverMarketplaces(
   const xdgData =
     process.env.XDG_DATA_HOME || (home !== "" ? path.join(home, ".local", "share") : "");
   const allowedRoots = [
-    worktreeRoot,
+    isFilesystemRoot(path.resolve(worktreeRoot)) ? "" : worktreeRoot,
     home !== "" ? path.join(home, ".agents") : "",
     xdgData !== "" ? path.join(xdgData, "agents") : "",
   ]
     .filter((root) => root !== "")
     .flatMap((root) => {
       const real = realpathOrNull(root);
-      return real === null ? [] : [real];
+      return real === null || isFilesystemRoot(real) ? [] : [real];
     });
-  for (const file of marketplaceFiles(projectRoot, worktreeRoot)) {
+  // A personal catalog keeps user scope even when the project is $HOME.
+  const candidates = marketplaceCandidates(projectRoot, worktreeRoot);
+  const userFiles = new Set(
+    candidates
+      .filter((candidate) => candidate.scope === "user")
+      .flatMap((candidate) => {
+        const real = realpathOrNull(candidate.file);
+        return real === null ? [] : [real];
+      })
+  );
+  for (const { file } of candidates) {
     if (!pathExists(file)) continue;
     const realFile = realpathOrNull(file);
     if (realFile === null || seen.has(realFile)) continue;
@@ -77,7 +107,7 @@ export function discoverMarketplaces(
       continue;
     }
     seen.add(realFile);
-    const parsed = parseMarketplace(realFile);
+    const parsed = parseMarketplace(realFile, userFiles.has(realFile) ? "user" : "project");
     if ("entry" in parsed) {
       found.push(parsed.entry);
     } else {
@@ -94,7 +124,7 @@ export function discoverMarketplaces(
 
 type ParseResult = { entry: Marketplace } | { problems: Problem[] };
 
-export function parseMarketplace(file: string): ParseResult {
+export function parseMarketplace(file: string, scope: "project" | "user" = "project"): ParseResult {
   const stat = lstatOrNull(file);
   if (stat === null || (!stat.isFile() && !stat.isSymbolicLink())) {
     return { problems: [{ level: "error", message: "marketplace.json is not a regular file" }] };
@@ -154,6 +184,7 @@ export function parseMarketplace(file: string): ParseResult {
     entry: {
       root,
       file,
+      scope,
       name,
       displayName:
         isRecord(doc.interface) && typeof doc.interface.displayName === "string"
@@ -241,9 +272,11 @@ function parseSource(
     }
     if (raw.sha !== undefined) {
       if (typeof raw.sha !== "string" || !SAFE_SHA_PATTERN.test(raw.sha)) {
-        return { error: "git sha must be a hexadecimal commit id" };
+        return {
+          error: "git sha must be a full 40- or 64-hex commit id (abbreviated ids are ambiguous)",
+        };
       }
-      source.sha = raw.sha;
+      source.sha = raw.sha.toLowerCase();
     }
     return { source };
   }

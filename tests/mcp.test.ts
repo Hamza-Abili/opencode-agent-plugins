@@ -267,11 +267,11 @@ describe("mapMcpServer", () => {
     expect("error" in external).toBe(true);
   });
 
-  test("rejects credentials, fragments and queries in remote URLs", () => {
+  test("rejects credentials and fragments in remote URLs", () => {
     for (const url of [
       "https://user:pass@tools.example.com/mcp",
       "https://tools.example.com/mcp#frag",
-      "https://tools.example.com/mcp?key=x",
+      "https://tools.example.com/mcp#",
     ]) {
       const result = mapMcpServer(
         { name: "remote", type: "streamable-http", url },
@@ -280,6 +280,30 @@ describe("mapMcpServer", () => {
       );
       expect("error" in result).toBe(true);
     }
+  });
+
+  test("accepts a query string and the 127.0.0.0/8 loopback range (spec §7.2.1)", () => {
+    for (const url of [
+      "https://tools.example.com/mcp?tenant=public",
+      "http://127.0.0.1:8080/mcp",
+      "http://127.10.20.30/mcp",
+      "http://localhost:3000/mcp",
+    ]) {
+      const result = mapMcpServer(
+        { name: "remote", type: "streamable-http", url },
+        "/plugins/demo",
+        "/data"
+      );
+      expect("config" in result).toBe(true);
+    }
+    expect(
+      "error" in
+        mapMcpServer(
+          { name: "remote", type: "streamable-http", url: "http://128.0.0.1/mcp" },
+          "/plugins/demo",
+          "/data"
+        )
+    ).toBe(true);
   });
 
   test("rejects malformed remote URLs and unsupported transports", () => {

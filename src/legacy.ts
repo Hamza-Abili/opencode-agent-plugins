@@ -4,11 +4,18 @@
  * v1 has no plugin transforms, so portable pieces are delivered the only
  * way v1 understands them:
  *
- * - **Skills** — v1 discovers `~/.config/opencode/skills/<name>/SKILL.md`.
- *   This adapter materializes one symlink per discovered skill into that
- *   directory, reconciled against a state file that records exactly which
- *   links it owns. It never touches a user directory or a foreign symlink,
- *   and it replaces its own link when a skill's source changes.
+ * - **Skills** — v1 discovers `~/.config/opencode/skills/<name>/SKILL.md`
+ *   (global) and `<project>/.opencode/skills/<name>/SKILL.md` (project).
+ *   This adapter materializes one symlink per discovered skill, keeping each
+ *   skill in its own scope: user-level and installed plugins go to the
+ *   global directory, project plugins (`<project>/.agents/plugins`) go to
+ *   that project's `.opencode/skills/` — never global, so opening a repo
+ *   cannot make its skills appear in every other session. Links are
+ *   reconciled against a state file that records exactly which links it
+ *   owns, per directory, under a lock (concurrent v1 instances in different
+ *   projects never remove each other's links). It never touches a user
+ *   directory or a foreign symlink, and it replaces its own link when a
+ *   skill's source changes.
  * - **MCP servers** — v1 plugins cannot inject config, and this adapter
  *   never edits user configuration implicitly. Each stdio/remote server is
  *   logged with a ready-to-paste config snippet carrying `enabled: false`;
@@ -22,7 +29,9 @@
  *   AGENT_PLUGINS_MCP        — "0"/"false" disables the MCP opt-in snippet
  *   AGENT_PLUGINS_PREFIX     — "1"/"true" prefixes snippet server names
  *   AGENT_PLUGINS_LOG_LEVEL  — debug|info|warn|error
- *   AGENT_PLUGINS_SKILLS_DIR — override the skill symlink directory
+ *   AGENT_PLUGINS_SKILLS_DIR — override the global skill symlink directory
+ *   AGENT_PLUGINS_V1_PROJECT_SKILLS — "0"/"false" never farms project plugin
+ *                              skills (default: farm into <project>/.opencode/skills)
  *
  * Marketplace installation is v2-only (requires `/ap` commands).
  *
@@ -34,6 +43,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { discoverPluginRoot, discoverPlugins } from "./discovery.ts";
 import { isInside, realpathOrNull, xdgConfigHome, xdgDataHome } from "./fs.ts";
+import { classifySource, resolveDataDir, type ScopeContext, scopeContext } from "./identity.ts";
+import { tryLock, unlock } from "./lockfile.ts";
 import { logger, setLogLevel } from "./log.ts";
 import { mapMcpServer } from "./mcp.ts";
 import { parseEnvOptions } from "./options.ts";
@@ -57,6 +68,8 @@ interface SkillFarmState {
    * orphan links farmed in a previous location.
    */
   farms?: Record<string, Record<string, string>>;
+  /** Ownership per project farm directory (`<project>/.opencode/skills`). */
+  projectFarms?: Record<string, Record<string, string>>;
 }
 
 const SKILL_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -104,7 +117,19 @@ function readState(file: string): SkillFarmState {
       } else if (skillsDir !== undefined && Object.keys(skills).length > 0) {
         farms[skillsDir] = skills;
       }
-      return { skills, skillsDir, farms };
+      const projectFarms: Record<string, Record<string, string>> = {};
+      const rawProject = (parsed as SkillFarmState).projectFarms;
+      if (typeof rawProject === "object" && rawProject !== null) {
+        for (const [dir, owned] of Object.entries(rawProject)) {
+          if (typeof owned !== "object" || owned === null || !path.isAbsolute(dir)) continue;
+          const safe: Record<string, string> = {};
+          for (const [name, source] of Object.entries(owned)) {
+            if (SKILL_NAME_PATTERN.test(name) && typeof source === "string") safe[name] = source;
+          }
+          if (Object.keys(safe).length > 0) projectFarms[dir] = safe;
+        }
+      }
+      return { skills, skillsDir, farms, projectFarms };
     }
   } catch {
     // missing or corrupt state: start from an empty manifest
@@ -115,13 +140,15 @@ function readState(file: string): SkillFarmState {
 function writeState(
   file: string,
   farms: Record<string, Record<string, string>>,
-  currentDir: string
+  currentDir: string,
+  projectFarms: Record<string, Record<string, string>> = {}
 ): void {
   try {
     const state: SkillFarmState = {
       skills: farms[currentDir] ?? {},
       skillsDir: currentDir,
       farms,
+      projectFarms,
     };
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = `${file}.tmp-${process.pid}`;
@@ -130,6 +157,38 @@ function writeState(
   } catch (error) {
     logger.warn(`cannot write skill farm state: ${String(error)}`);
   }
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+const LOCK_STALE_MS = 60_000;
+
+/**
+ * Run `fn` holding an exclusive lock next to the state file, so concurrent
+ * v1 instances serialise their read–reconcile–write cycles. A lock held by a
+ * dead process (or older than a minute) is taken over. Returns false when
+ * the lock could not be acquired; the caller then changes nothing.
+ */
+export function withStateLock(stateFile: string, fn: () => void, timeoutMs = 5_000): boolean {
+  const lock = `${stateFile}.lock`;
+  try {
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+  } catch {
+    return false;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (!tryLock(lock, LOCK_STALE_MS)) {
+    if (Date.now() >= deadline) return false;
+    sleepSync(50);
+  }
+  try {
+    fn();
+  } finally {
+    unlock(lock);
+  }
+  return true;
 }
 
 function readlinkOrNull(target: string): string | null {
@@ -272,20 +331,27 @@ export function reconcileSkillFarm(
 function cleanupSkillFarm(): void {
   const currentDir = skillsDirFromEnv();
   const stateFile = stateFileFromEnv();
-  const previous = readState(stateFile);
-  const farms: Record<string, Record<string, string>> = { ...(previous.farms ?? {}) };
-  if (previous.skillsDir !== undefined && Object.keys(previous.skills).length > 0) {
-    farms[previous.skillsDir] = { ...(farms[previous.skillsDir] ?? {}), ...previous.skills };
-  }
-
-  // Clean every directory links are known to live in; failed removals stay
-  // recorded under their own directory so a later run can retry.
-  for (const dir of Object.keys(farms)) {
-    const result = reconcileSkillFarm({ skills: farms[dir], skillsDir: dir }, new Map(), dir);
-    if (Object.keys(result.skills).length === 0) delete farms[dir];
-    else farms[dir] = result.skills;
-  }
-  writeState(stateFile, farms, currentDir);
+  const locked = withStateLock(stateFile, () => {
+    const previous = readState(stateFile);
+    const farms: Record<string, Record<string, string>> = { ...(previous.farms ?? {}) };
+    if (previous.skillsDir !== undefined && Object.keys(previous.skills).length > 0) {
+      farms[previous.skillsDir] = { ...(farms[previous.skillsDir] ?? {}), ...previous.skills };
+    }
+    const projectFarms: Record<string, Record<string, string>> = {
+      ...(previous.projectFarms ?? {}),
+    };
+    // Clean every directory links are known to live in; failed removals stay
+    // recorded under their own directory so a later run can retry.
+    for (const record of [farms, projectFarms]) {
+      for (const dir of Object.keys(record)) {
+        const result = reconcileSkillFarm({ skills: record[dir], skillsDir: dir }, new Map(), dir);
+        if (Object.keys(result.skills).length === 0) delete record[dir];
+        else record[dir] = result.skills;
+      }
+    }
+    writeState(stateFile, farms, currentDir, projectFarms);
+  });
+  if (!locked) logger.warn("skill farm state is locked by another instance — cleanup skipped");
 }
 
 /**
@@ -296,7 +362,14 @@ function cleanupSkillFarm(): void {
  * Duplicate names across plugins keep the first entry (v2 behaves the same).
  * Exported for tests.
  */
-export function mcpSnippet(plugins: DiscoveredPlugin[], prefix: boolean): string {
+export function mcpSnippet(
+  plugins: DiscoveredPlugin[],
+  prefix: boolean,
+  scope: ScopeContext = scopeContext(
+    process.cwd(),
+    path.join(xdgDataHome(), "opencode-agent-plugins", "installed")
+  )
+): string {
   const dataRoot = path.join(xdgDataHome(), "opencode-agent-plugins", "data");
   const seen = new Set<string>();
   const entries: string[] = [];
@@ -312,17 +385,16 @@ export function mcpSnippet(plugins: DiscoveredPlugin[], prefix: boolean): string
       }
       seen.add(display);
 
-      const dataDir = path.join(dataRoot, plugin.slug);
-      // Create PLUGIN_DATA before mapping: a `${PLUGIN_DATA}` cwd must
-      // resolve against a directory that already exists.
-      if (server.type === "stdio") {
-        try {
-          fs.mkdirSync(dataDir, { recursive: true });
-        } catch (error) {
-          logger.warn(`cannot create plugin data directory ${dataDir}: ${String(error)}`);
-        }
-      }
-      const mapped = mapMcpServer(server, plugin.root, dataDir);
+      // Per-source data directory (never shared between same-named plugins
+      // from different locations). The snippet is disabled, so nothing is
+      // created on disk until the user opts in and the server starts.
+      const dataDir = resolveDataDir(
+        dataRoot,
+        plugin.slug,
+        classifySource(plugin.root, scope),
+        false
+      );
+      const mapped = mapMcpServer(server, plugin.root, dataDir, { createDataDirs: false });
       if ("error" in mapped) {
         logger.warn(`mcp server ${JSON.stringify(display)} skipped in snippet: ${mapped.error}`);
         continue;
@@ -378,6 +450,113 @@ function mergeDirectRoots(discovery: DiscoveryResult, roots: string[]): Discover
   return merged;
 }
 
+/**
+ * A repository could make `.opencode` or `.opencode/skills` a symlink to any
+ * directory (for example the global skills directory). Only farm into real
+ * directories that resolve inside the project.
+ */
+function safeProjectFarm(projectRoot: string, farmDir: string): boolean {
+  for (const candidate of [path.join(projectRoot, ".opencode"), farmDir]) {
+    const stat = lstatOrNull(candidate);
+    if (stat !== null && !stat.isDirectory()) return false;
+  }
+  const real = realpathOrNull(farmDir);
+  return real === null || isInside(real, projectRoot);
+}
+
+function projectSkillsEnabled(): boolean {
+  const value = process.env.AGENT_PLUGINS_V1_PROJECT_SKILLS;
+  return !(value !== undefined && ["0", "false", "no"].includes(value.toLowerCase()));
+}
+
+/**
+ * Farm skills by scope: user/installed plugins into the global directory,
+ * project plugins into `<project>/.opencode/skills/`. Only the global farm
+ * and THIS project's farm are reconciled; other projects' farms are left to
+ * their own sessions. Exported for tests.
+ */
+export function farmSkills(discovery: DiscoveryResult, scope: ScopeContext): void {
+  const skillsDir = skillsDirFromEnv();
+  const stateFile = stateFileFromEnv();
+  const projectDir =
+    scope.projectRoot !== null ? path.join(scope.projectRoot, ".opencode", "skills") : null;
+
+  const globalSkills = new Map<string, string>();
+  const projectSkills = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const plugin of discovery.plugins) {
+    const identity = classifySource(plugin.root, scope);
+    for (const skill of plugin.skills) {
+      const target = identity.scope === "project" ? projectSkills : globalSkills;
+      const key = `${identity.scope === "project" ? "p" : "g"}:${skill.name}`;
+      if (seen.has(key)) {
+        logger.warn(`skill ${JSON.stringify(skill.name)} appears in multiple plugins — first wins`);
+        continue;
+      }
+      seen.add(key);
+      const sourceDir = path.dirname(skill.path);
+      if (isInside(sourceDir, plugin.root)) target.set(skill.name, sourceDir);
+    }
+  }
+  let projectReason: string | null = null;
+  if (projectDir === null) projectReason = "no project root";
+  else if (!projectSkillsEnabled()) projectReason = "AGENT_PLUGINS_V1_PROJECT_SKILLS=0";
+  else if (!safeProjectFarm(scope.projectRoot as string, projectDir))
+    projectReason = `${projectDir} or its parent is not a real directory inside the project`;
+  if (projectSkills.size > 0 && projectReason !== null) {
+    logger.info(
+      `${projectSkills.size} project skill(s) not farmed (${projectReason}) — project skills are never made global`
+    );
+    projectSkills.clear();
+  }
+
+  const locked = withStateLock(stateFile, () => {
+    const previous = readState(stateFile);
+    const farms: Record<string, Record<string, string>> = { ...(previous.farms ?? {}) };
+    if (previous.skillsDir !== undefined && Object.keys(previous.skills).length > 0) {
+      farms[previous.skillsDir] = { ...(farms[previous.skillsDir] ?? {}), ...previous.skills };
+    }
+    const projectFarms: Record<string, Record<string, string>> = {
+      ...(previous.projectFarms ?? {}),
+    };
+    // A changed AGENT_PLUGINS_SKILLS_DIR must not orphan links farmed in the
+    // previous global location: clean them before farming the new directory.
+    for (const dir of Object.keys(farms)) {
+      if (dir === skillsDir) continue;
+      const result = reconcileSkillFarm({ skills: farms[dir], skillsDir: dir }, new Map(), dir);
+      if (Object.keys(result.skills).length === 0) delete farms[dir];
+      else farms[dir] = result.skills;
+    }
+    // Global farm: user-level and installed plugins only. Links an older
+    // version farmed here for project plugins are owned, so they are removed.
+    const owned = reconcileSkillFarm(
+      { skills: farms[skillsDir] ?? {}, skillsDir },
+      globalSkills,
+      skillsDir
+    );
+    if (Object.keys(owned.skills).length === 0) delete farms[skillsDir];
+    else farms[skillsDir] = owned.skills;
+
+    if (
+      projectDir !== null &&
+      (projectSkills.size > 0 || projectFarms[projectDir] !== undefined) &&
+      safeProjectFarm(scope.projectRoot as string, projectDir)
+    ) {
+      const ownedProject = reconcileSkillFarm(
+        { skills: projectFarms[projectDir] ?? {}, skillsDir: projectDir },
+        projectSkills,
+        projectDir
+      );
+      if (Object.keys(ownedProject.skills).length === 0) delete projectFarms[projectDir];
+      else projectFarms[projectDir] = ownedProject.skills;
+    }
+    writeState(stateFile, farms, skillsDir, projectFarms);
+  });
+  if (!locked) {
+    logger.warn("skill farm state is locked by another instance — skills not reconciled this run");
+  }
+}
+
 /** Default export for the `./legacy` subpath: a v1 plugin factory. */
 export default function createLegacyPlugin(input: V1PluginInput): Record<string, never> {
   const disabled = process.env.AGENT_PLUGINS_DISABLED;
@@ -401,6 +580,7 @@ export default function createLegacyPlugin(input: V1PluginInput): Record<string,
   try {
     const options = parseEnvOptions(directory);
     setLogLevel(options.logLevel);
+    const scope = scopeContext(directory, options.installRoot);
 
     const packages = resolvePackages(options.packages, directory);
     for (const resolution of packages) {
@@ -436,51 +616,12 @@ export default function createLegacyPlugin(input: V1PluginInput): Record<string,
         logger.warn(`cannot clean the skill farm with skills disabled: ${String(error)}`);
       }
     } else {
-      const skillsDir = skillsDirFromEnv();
-      const stateFile = stateFileFromEnv();
-      const previous = readState(stateFile);
-
-      const current = new Map<string, string>();
-      const seen = new Set<string>();
-      for (const plugin of discovery.plugins) {
-        for (const skill of plugin.skills) {
-          if (seen.has(skill.name)) {
-            logger.warn(
-              `skill ${JSON.stringify(skill.name)} appears in multiple plugins — first wins`
-            );
-            continue;
-          }
-          seen.add(skill.name);
-          const sourceDir = path.dirname(skill.path);
-          if (isInside(sourceDir, plugin.root)) current.set(skill.name, sourceDir);
-        }
-      }
-
-      const farms: Record<string, Record<string, string>> = { ...(previous.farms ?? {}) };
-      if (previous.skillsDir !== undefined && Object.keys(previous.skills).length > 0) {
-        farms[previous.skillsDir] = { ...(farms[previous.skillsDir] ?? {}), ...previous.skills };
-      }
-      // A changed AGENT_PLUGINS_SKILLS_DIR must not orphan links farmed in
-      // the previous location: clean them before farming the new directory.
-      for (const dir of Object.keys(farms)) {
-        if (dir === skillsDir) continue;
-        const result = reconcileSkillFarm({ skills: farms[dir], skillsDir: dir }, new Map(), dir);
-        if (Object.keys(result.skills).length === 0) delete farms[dir];
-        else farms[dir] = result.skills;
-      }
-      const owned = reconcileSkillFarm(
-        { skills: farms[skillsDir] ?? {}, skillsDir },
-        current,
-        skillsDir
-      );
-      if (Object.keys(owned.skills).length === 0) delete farms[skillsDir];
-      else farms[skillsDir] = owned.skills;
-      writeState(stateFile, farms, skillsDir);
+      farmSkills(discovery, scope);
     }
 
     const mcpCount = discovery.plugins.reduce((sum, plugin) => sum + plugin.mcpServers.length, 0);
     if (mcpCount > 0 && options.mcp) {
-      const snippet = mcpSnippet(discovery.plugins, options.prefix);
+      const snippet = mcpSnippet(discovery.plugins, options.prefix, scope);
       if (snippet !== "") logger.info(`${mcpCount} MCP server(s) discovered.\n${snippet}`);
     } else if (mcpCount > 0) {
       logger.debug("MCP disabled by AGENT_PLUGINS_MCP — snippet not generated");

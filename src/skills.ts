@@ -9,7 +9,13 @@
 
 import path from "node:path";
 import { parseSkillFile } from "./frontmatter.ts";
-import { listEntries, lstatOrNull, readText, resolvedInside } from "./fs.ts";
+import {
+  listEntries,
+  lstatOrNull,
+  MAX_SKILL_BYTES,
+  readTextLimited,
+  resolvedInside,
+} from "./fs.ts";
 import type { AgentSkill, Problem } from "./types.ts";
 
 export function discoverSkills(root: string): { skills: AgentSkill[]; problems: Problem[] } {
@@ -56,14 +62,15 @@ export function discoverSkills(root: string): { skills: AgentSkill[]; problems: 
       });
       continue;
     }
-    const content = readText(realSkillFile);
-    if (content === null) {
+    const read = readTextLimited(realSkillFile, MAX_SKILL_BYTES);
+    if ("error" in read) {
       problems.push({
         level: "warning",
-        message: `skill ${JSON.stringify(entry.name)}: cannot read SKILL.md`,
+        message: `skill ${JSON.stringify(entry.name)}: cannot read SKILL.md (${read.error}) — skipped`,
       });
       continue;
     }
+    const content = read.text;
     const parsed = parseSkillFile(content, entry.name, realSkillFile);
     if ("error" in parsed) {
       problems.push({

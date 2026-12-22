@@ -9,12 +9,31 @@
 
 import path from "node:path";
 import { buildDefaultDirectories } from "./discovery.ts";
-import { xdgDataHome } from "./fs.ts";
+import { homeDir, xdgDataHome } from "./fs.ts";
+import { logger } from "./log.ts";
 import type { LogLevel, PluginOptions } from "./types.ts";
 import { DEFAULT_OPTIONS, LOG_LEVELS } from "./types.ts";
 
 function defaultInstallRoot(): string {
   return path.join(xdgDataHome(), "opencode-agent-plugins", "installed");
+}
+
+/**
+ * The install store must be an absolute path (a leading `~/` expands to
+ * `$HOME`). A relative value would resolve against the process cwd and point
+ * startup cleanup at an arbitrary directory, so it falls back to the default.
+ */
+export function resolveInstallRoot(raw: unknown): string {
+  if (typeof raw !== "string" || raw.trim() === "") return defaultInstallRoot();
+  let value = raw.trim();
+  if (value === "~" || value.startsWith("~/")) value = path.join(homeDir(), value.slice(1));
+  if (!path.isAbsolute(value)) {
+    logger.warn(
+      `installRoot ${JSON.stringify(raw)} is not an absolute path — using the default store`
+    );
+    return defaultInstallRoot();
+  }
+  return path.normalize(value);
 }
 
 function asStringArray(value: unknown): string[] | undefined {
@@ -60,10 +79,7 @@ export function parseOptions(raw: unknown, cwd: string): PluginOptions {
     logLevel: asLogLevel(record.logLevel) ?? DEFAULT_OPTIONS.logLevel,
     packages: asStringArray(record.packages) ?? [],
     marketplaces: asBoolean(record.marketplaces) ?? DEFAULT_OPTIONS.marketplaces,
-    installRoot:
-      typeof record.installRoot === "string" && record.installRoot !== ""
-        ? record.installRoot
-        : defaultInstallRoot(),
+    installRoot: resolveInstallRoot(record.installRoot),
   };
 }
 
@@ -104,9 +120,6 @@ export function parseEnvOptions(cwd: string): PluginOptions {
     logLevel: asLogLevel(env.AGENT_PLUGINS_LOG_LEVEL) ?? DEFAULT_OPTIONS.logLevel,
     packages: asStringArray(env.AGENT_PLUGINS_PACKAGES) ?? [],
     marketplaces: booleanEnv("AGENT_PLUGINS_MARKETPLACES", DEFAULT_OPTIONS.marketplaces),
-    installRoot:
-      env.AGENT_PLUGINS_INSTALL_ROOT !== undefined && env.AGENT_PLUGINS_INSTALL_ROOT !== ""
-        ? env.AGENT_PLUGINS_INSTALL_ROOT
-        : defaultInstallRoot(),
+    installRoot: resolveInstallRoot(env.AGENT_PLUGINS_INSTALL_ROOT),
   };
 }

@@ -1,6 +1,119 @@
 # Changelog
 
-## Unreleased — compatibility watchdog automation
+## 1.4.0 — source-bound trust, Agent Plugins 1.1.0, live MCP reload
+
+Security (MCP trust and update provenance):
+
+- **Approvals are bound to the plugin's source and content, not its name.**
+  `/ap enable` stores the source identity (scope `project`/`user`/`installed`
+  + canonical root) and a fingerprint (exact `plugin.json`, server
+  configuration, `./` command and plugin-local file arguments). Before, a
+  project plugin that declared the same `name` as a trusted global plugin
+  inherited its enabled state and its `PLUGIN_DATA` directory. Now such a
+  lookalike gets its own id (`<name>@<source-id>::<server>`), starts
+  disabled, gets its own data directory, is reported in `/ap status`, and
+  cannot displace an enabled server by name.
+- **A changed server needs re-approval.** When the fingerprint changes
+  (`git pull`, package bump, `/ap update`, edited files) the server is
+  registered disabled and `/ap status` shows "CHANGED since approval".
+- **`/ap update` uses the recorded install source only.** A catalog (for
+  example a project `marketplace.json`) can no longer redirect an installed
+  plugin to another repository, and the recorded source is never rewritten.
+  A catalog that now lists a different source is reported.
+- Git installs require the manifest name to equal the entry name, accept only
+  full 40/64-hex `sha` pins, refuse a `ref` that names both a branch and a
+  different tag, and verify the checked-out commit. Git runs without
+  prompts, without hooks, with a hard timeout, and the commit is parsed
+  strictly from stdout (a warning can no longer be recorded as the commit).
+- Startup cleanup only runs in a store carrying this plugin's marker (stores
+  from older versions are recognised by `.provenance/`), takes a store lock,
+  and only removes its own leftovers from processes that have exited.
+  `installRoot` must be absolute (`~/` expands).
+- Installed local/npm sources are stored with their scope: an entry from a
+  project catalog is loaded only inside that project (before, it was loaded
+  in every project).
+- Uninstalling a managed plugin forgets approvals for its store path.
+- Lock files (install store, v1 state) take over a stale lock under a
+  short-lived takeover guard and re-check it there, so two processes can no
+  longer both hold the lock after a crash. Locks carry a per-process token,
+  so a lock left by an earlier process with the same pid (reboot, container)
+  is stale; the install-store lock is also taken over after 30 minutes, and
+  the "another install/update is running" message names the lock file.
+- A failing install-store cleanup at startup is logged and no longer stops
+  the plugin from loading.
+
+Migration from 1.3.x:
+
+- Name-only approvals are bound **once**, on the first 1.4 start, and only
+  when the name resolves to exactly one server, is not shared by another
+  source, and the plugin is not project-scoped. Everything else is shown as
+  needing re-approval and never binds later (a same-named plugin that appears
+  afterwards stays disabled); uninstalling a plugin also forgets its pending
+  names. Existing disables apply to every matching server.
+- An existing `data/<name>` directory is handed over only to the source whose
+  approval was carried over by that migration. Every other source, including
+  an explicitly enabled different plugin with the same name, gets
+  `data/<name>@<source-id>`. v1 opt-in snippets now print the per-source
+  path too (blocks you already pasted are unchanged).
+- Unscoped installed-source records load once they can be bound to their
+  project. Storage moves to `mcp-state` version 3.
+- **Git installs pinned to an abbreviated `sha` must be reinstalled**: such
+  catalog entries are now rejected, and `/ap update` refuses a recorded
+  short pin. Pin a full 40/64-hex commit, then `/ap uninstall` and
+  `/ap install` again.
+- `enabledMcp` and `installRoot` are configuration-level trust: `enabledMcp`
+  enables by name without a fingerprint, and anything inside `installRoot`
+  counts as installed (user) scope — except when a non-default store lies
+  inside the current project, where its contents stay project-scoped (a
+  project rooted at `$HOME`, or a store under the XDG data home, never
+  demotes the store).
+
+Spec and correctness:
+
+- **Agent Plugins 1.1.0** is supported alongside 1.0.0 through a
+  version-keyed rule table: `displayName`, `privacyPolicyUrl`,
+  `termsOfServiceUrl`, per-server `extensions` (ignored; non-object skips the
+  server), stricter 1.1.0 manifest `extensions`, and the §10.1 rule that
+  `mcp.json` must target the same version as `plugin.json`. A hooks-only
+  package is reported (hooks are not implemented).
+- **`/ap reload`, `install`, `update` and `uninstall` refresh MCP servers.**
+  The MCP transform used a startup snapshot, so new servers could not be
+  enabled and edited ones stayed stale until restart.
+- Skill content is now the body after the frontmatter, like native OpenCode
+  skills. A UTF-8 BOM is accepted; `----` is no longer a frontmatter opener.
+- Remote MCP URLs may carry a query string (allowed by the spec); loopback
+  means `localhost` or any 127.0.0.0/8 / `::1` literal; header names/values
+  are validated and case-insensitive duplicates rejected.
+- Read caps: 1 MiB per JSON document, 256 KiB per `SKILL.md`.
+- No `PLUGIN_DATA` (or `${PLUGIN_DATA}` cwd) directory is created for a
+  disabled server.
+- Project discovery and catalogs stop at the git root and `$HOME`; outside a
+  git repository only the current directory is scanned, and `/` is never a
+  project location.
+- `/ap status` shows each plugin's source and each server's id, state and
+  command line or URL; `/ap marketplace` shows the catalog file.
+
+v1 adapter:
+
+- Project plugin skills are linked into `<project>/.opencode/skills/`, never
+  into the global skills directory (`AGENT_PLUGINS_V1_PROJECT_SKILLS=0`
+  disables project farming). Links an older version farmed globally for
+  project skills are removed. The state file is updated under a lock, so
+  concurrent v1 sessions no longer remove each other's links; a `.opencode`
+  that is a symlink is never farmed into.
+
+Release and docs:
+
+- The release workflow fails when `NPM_TOKEN` is missing (it used to pass
+  without publishing) and publishes with npm provenance. CI pins Bun and
+  runs with read-only permissions.
+- README/SECURITY: corrected the TSC list, the upstream issue status
+  (#40993 closed as not planned) and the install-pinning claims; documented
+  the trust model and its residual limits.
+- 254 tests (was 192), including real-git tests against local repositories;
+  the test run isolates `XDG_DATA_HOME`.
+
+Compatibility watchdog automation:
 
 - `upstream-watch` now closes its own compatibility loop: it installs the
   exact new OpenCode version, runs `bun run compat` (CI plus live smoke),

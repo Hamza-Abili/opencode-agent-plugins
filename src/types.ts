@@ -14,9 +14,15 @@ export interface Problem {
   message: string;
 }
 
-/** Subset of the Agent Plugins 1.0.0 manifest we consume. */
+/** Agent Plugins specification versions this client implements. */
+export type SpecVersion = "1.0.0" | "1.1.0";
+
+/** Subset of the Agent Plugins 1.0.0 / 1.1.0 manifest we consume. */
 export interface PluginManifest {
   name: string;
+  /** Specification version declared by `$schema`. */
+  specVersion: SpecVersion;
+  displayName?: string;
   version?: string;
   description?: string;
   author?: { name?: string; email?: string; url?: string };
@@ -24,6 +30,8 @@ export interface PluginManifest {
   repository?: string;
   license?: string;
   keywords?: string[];
+  privacyPolicyUrl?: string;
+  termsOfServiceUrl?: string;
 }
 
 /** A validated, loadable Agent Skill (SKILL.md). */
@@ -33,7 +41,7 @@ export interface AgentSkill {
   description: string;
   /** Absolute, symlink-resolved path of the SKILL.md file. */
   path: string;
-  /** Raw SKILL.md contents. */
+  /** SKILL.md body after the frontmatter block (what native skills expose). */
   content: string;
 }
 
@@ -76,6 +84,8 @@ export interface DiscoveredPlugin {
   /** Manifest name — safe as a filesystem slug and an OpenCode id. */
   slug: string;
   manifest: PluginManifest;
+  /** sha256 of the exact plugin.json bytes (part of the trust fingerprint). */
+  manifestDigest: string;
   skills: AgentSkill[];
   mcpServers: McpServer[];
   /** Non-fatal findings collected while loading this plugin. */

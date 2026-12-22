@@ -11,11 +11,11 @@
 Contract-checked against the OpenCode v2 plugin API (tested on 2.6.7;
 the `./legacy` entry follows the v1 factory contract).
 
-[Agent Plugins 1.0](https://agent-plugins.org) is the vendor-neutral packaging format for Agent Skills and MCP servers (TSC: Amazon, Cursor, Microsoft, OpenAI, Vercel, Google). Codex, VS Code, Kiro and ChatGPT load it natively; OpenCode does not. This plugin closes the gap:
+[Agent Plugins](https://agent-plugins.org) (1.0.0 and 1.1.0) is the vendor-neutral packaging format for Agent Skills, MCP servers and hooks (initial TSC: Amazon, Cursor, Microsoft, OpenAI, Vercel). Several clients load it natively (see the spec site's compatible-clients page); OpenCode core does not. This plugin closes the gap:
 
 - **Discover** portable packages from standard directories and npm packages — no config entry per plugin.
 - **Load** skills into OpenCode's real skill registry and MCP servers into the real MCP registry.
-- **Stay safe**: MCP servers are registered **disabled** until you explicitly enable them; nothing is executed at startup; no silent config edits.
+- **Stay safe**: MCP servers are registered **disabled** until you explicitly enable them; an approval is bound to the plugin's location and content, so a same-named lookalike or a changed server is never trusted automatically; nothing is executed at startup; no silent config edits.
 - **Manage** everything in-editor on v2: `/ap status`, `enable`, `disable`, `marketplace`, `install`, `update`, `uninstall`, `packages`, `reload`.
 
 Zero runtime dependencies. MIT. Works on OpenCode v1 (`./legacy` export) and v2.
@@ -41,13 +41,13 @@ Restart OpenCode. Any Agent Plugin dropped into `~/.agents/plugins/` or `<projec
 }
 ```
 
-v1 loads **skills** through OpenCode's native skill discovery via a state-tracked symlink farm (only entries this plugin created are ever touched). MCP servers can't be injected on v1 (no config hook there): the plugin logs a ready-to-paste `mcp` block with `enabled: false` for every discovered server — you opt in explicitly.
+v1 loads **skills** through OpenCode's native skill discovery via a state-tracked symlink farm (only entries this plugin created are ever touched). Skills keep their scope: user-level and installed plugins are linked into `~/.config/opencode/skills/`, project plugins into that project's `.opencode/skills/` (set `AGENT_PLUGINS_V1_PROJECT_SKILLS=0` to never farm project skills). A project's skills never become global. MCP servers can't be injected on v1 (no config hook there): the plugin logs a ready-to-paste `mcp` block with `enabled: false` for every discovered server — you opt in explicitly.
 
 ## Discovery
 
 | Scope | Location |
 | --- | --- |
-| Project (walked up to the git worktree root) | `.agents/plugins/<plugin>/plugin.json` |
+| Project (walked up to the git worktree root; outside a git repo only the current directory — never above `$HOME` or at `/`) | `.agents/plugins/<plugin>/plugin.json` |
 | Global | `~/.agents/plugins/<plugin>/plugin.json` |
 | Global (XDG data) | `$XDG_DATA_HOME/agents/plugins/<plugin>/plugin.json` |
 | npm packages | `packages` option → `<project>/node_modules/<pkg>/plugin.json` (then the OpenCode cache) |
@@ -57,19 +57,27 @@ Marketplace catalogs are read from `<project>/.agents/plugins/marketplace.json` 
 ## Commands (v2)
 
 ```
-/ap status                  — plugins, skills, MCP servers (enabled/disabled), warnings
+/ap status                  — plugins with their source, skills, MCP servers: id, state and what each runs
 /ap list                    — compact plugin list
 /ap enable <mcp-server>     — enable one MCP server (persists across sessions)
 /ap disable <mcp-server>    — disable it again
 /ap marketplace             — list marketplace catalogs and entries
 /ap install <plugin>        — install a marketplace entry (explicit action only)
-/ap update <plugin>         — re-install a managed git entry
+/ap update <plugin>         — update a managed git install from its recorded source
 /ap uninstall <plugin>      — remove a managed install
 /ap packages                — show configured npm package sources
 /ap reload                  — rescan every source
 ```
 
-Enable state is keyed by a canonical `<plugin>::<server>` identity, so flipping the `prefix` option or renaming a display name never loses your choices. Ambiguous names are reported with the candidates instead of guessed, and an alias that resolves to more than one server never enables anything. `enabledMcp` is a session seed: it is applied at every startup but never persisted. `/ap enable` and `/ap disable` persist explicit decisions, and an explicit disable wins over the seed.
+`/ap enable` records an approval bound to the server's **source** (the plugin's canonical location and scope: `project`, `user` or `installed`) and a **fingerprint** of what will run (the exact `plugin.json`, the server's command/args/env/cwd or url/headers, and the contents of plugin-local files it references: the `./` command and arguments that point to files inside the plugin). The plugin's self-declared name is only a label:
+
+- a plugin with the same name from another location (for example a project that ships a lookalike of a global plugin) gets its own id `<plugin>@<source-id>::<server>`, starts disabled, never shares the trusted plugin's `PLUGIN_DATA` directory, and is flagged in `/ap status`;
+- if the fingerprint changes (`git pull`, package bump, `/ap update`, edited files) the server is registered disabled and `/ap status` shows **CHANGED since approval** until you review and `/ap enable` it again;
+- names that match more than one server are reported with the candidates and never enable anything.
+
+The display name and the `prefix` option do not affect approvals. `enabledMcp` is a session seed: it is applied at every startup but never persisted, and it is name-based (see Trust model). `/ap disable` persists and wins over the seed.
+
+Upgrading from 1.3.x: existing approvals (stored by name only) are bound to a source once, on the first 1.4 start, and only when the name resolves to exactly one server, that name is not shared by another source, and the plugin is not project-scoped. Every other approval is shown as needing re-approval and never binds to a plugin that appears later; existing disables are kept (they apply to every matching server). An existing `PLUGIN_DATA/<plugin>` directory stays with the source whose approval was migrated; every other source gets its own directory. Git installs pinned to an abbreviated `sha` must be reinstalled with a full commit id.
 
 ## Marketplace
 
@@ -79,11 +87,11 @@ Supported sources:
 
 | Source | Behaviour |
 | --- | --- |
-| `local` (`./path`) | Registered in place; must stay inside the marketplace root. |
-| `url` / `git-subdir` | Cloned into the managed store, pinned to the resolved commit; provenance recorded. |
+| `local` (`./path`) | Registered in place; must stay inside the marketplace root. An entry from a project catalog is loaded only inside that project. |
+| `url` / `git-subdir` | Cloned into the managed store; the checked-out commit is verified and recorded with the source (provenance). `sha` pins must be full 40/64-hex ids; a `ref` that names both a branch and a different tag is refused. The plugin's `plugin.json` name must equal the entry name. |
 | `npm` | Resolved from the project's `node_modules` (falling back to the OpenCode cache); install stays a package-manager decision. `version`/`registry` are catalog metadata (validated for shape, not enforced) but resolution always uses the installed package — pin it in your package manager. |
 
-Install rules: only explicit `/ap install`; only `https`/`ssh` git URLs; no credentials, queries or fragments; validated refs/SHAs (no option injection); no `..` traversal; the target must pass the full plugin loader (manifest containment included) before the install completes; the copy is staged and renamed, so a failure never leaves a half-installed directory. `/ap update` fetches and validates the replacement first, then swaps with rollback — a failed update leaves the old install working. `/ap uninstall` removes managed copies; local/npm sources are only unregistered, never deleted. Entries with `policy.installation: NOT_AVAILABLE` are listed but not installable.
+Install rules: only explicit `/ap install`; only `https`/`ssh` git URLs; no credentials, queries or fragments; validated refs/SHAs (no option injection); no `..` traversal; git runs non-interactively (no credential or host-key prompts) with a timeout; the target must pass the full plugin loader (manifest containment included) before the install completes; the copy is staged and renamed, so a failure never leaves a half-installed directory. `/ap update <plugin>` fetches **only from the source recorded at install time** — a catalog (for example a project's `marketplace.json`) cannot redirect it, and the recorded source is never rewritten; if a catalog now lists a different source, the update says so and tells you to uninstall and reinstall to switch. The replacement is validated first and swapped with rollback, so a failed update leaves the old install working; a changed MCP server needs re-approval afterwards. Startup cleanup only runs inside a store marked as created by this plugin and only removes its own leftovers from processes that are no longer running; installs, updates and cleanup take a store lock. `/ap uninstall` removes managed copies; local/npm sources are only unregistered, never deleted. Entries with `policy.installation: NOT_AVAILABLE` are listed but not installable.
 
 ## npm-shipped Agent Plugins
 
@@ -113,33 +121,39 @@ The package must be installed in the project (`bun add …`) or resolved from th
 | `enabledMcp` | `string[]` | `[]` | Session seed: servers to enable at startup. Seeds are not persisted; `/ap enable`/`/ap disable` decisions are, and a disable wins over the seed. Removing an entry disables a seeded server on the next start. Upgrading from ≤1.1.x migrates option-derived entries once; if the option was removed before upgrading, run `/ap disable` once. |
 | `packages` | `string[]` | `[]` | npm packages that bundle an Agent Plugin. |
 | `marketplaces` | `boolean` | `true` | Read `.agents/plugins/marketplace.json` catalogs. |
-| `installRoot` | `string` | `$XDG_DATA_HOME/opencode-agent-plugins/installed` | Managed install store. |
+| `installRoot` | `string` | `$XDG_DATA_HOME/opencode-agent-plugins/installed` | Managed install store. Must be absolute (`~/` expands); a relative value falls back to the default. Configuration-level trust: its contents count as installed scope, unless a non-default store lies inside the current project (never for a project rooted at `$HOME` or a store under the XDG data home). |
 | `logLevel` | `"debug" \| "info" \| "warn" \| "error"` | `"info"` | Log verbosity. |
 
-On v1 the same behaviour is configured through environment variables: `AGENT_PLUGINS_DIRS`, `AGENT_PLUGINS_PACKAGES`, `AGENT_PLUGINS_SKILLS`, `AGENT_PLUGINS_MCP`, `AGENT_PLUGINS_PREFIX`, `AGENT_PLUGINS_LOG_LEVEL`, `AGENT_PLUGINS_SKILLS_DIR`, `AGENT_PLUGINS_DISABLED`. Marketplace installation and MCP auto-enable are v2-only (v1 has no command API or config injection); `AGENT_PLUGINS_MARKETPLACES`, `AGENT_PLUGINS_INSTALL_ROOT` and `AGENT_PLUGINS_ENABLED_MCP` are accepted but have no effect on v1.
+On v1 the same behaviour is configured through environment variables: `AGENT_PLUGINS_DIRS`, `AGENT_PLUGINS_PACKAGES`, `AGENT_PLUGINS_SKILLS`, `AGENT_PLUGINS_MCP`, `AGENT_PLUGINS_PREFIX`, `AGENT_PLUGINS_LOG_LEVEL`, `AGENT_PLUGINS_SKILLS_DIR`, `AGENT_PLUGINS_V1_PROJECT_SKILLS`, `AGENT_PLUGINS_DISABLED`. Marketplace installation and MCP auto-enable are v2-only (v1 has no command API or config injection); `AGENT_PLUGINS_MARKETPLACES`, `AGENT_PLUGINS_INSTALL_ROOT` and `AGENT_PLUGINS_ENABLED_MCP` are accepted but have no effect on v1.
 
 ## Trust model
 
 - **Skills are data.** Registering one never executes anything. Skill *content* still enters the agent's context — treat it as untrusted prompt material.
-- **MCP servers are code.** They always start disabled (`disabled: true` in the v2 transform contract; `enabled: false` in v1 config). Enabling one is explicit, persistent, per-server, and reversible.
+- **MCP servers are code.** They always start disabled (`disabled: true` in the v2 transform contract; `enabled: false` in v1 config). Enabling one is explicit, persistent, per-server and reversible, and the approval is bound to the plugin's source and a content fingerprint (see Commands). The fingerprint covers the manifest, the server configuration and the plugin-local files the server names directly; it does **not** cover everything an interpreter may load (for example a script's own imports or `node_modules`), nor anything a bare command such as `npx` downloads. Review a server before enabling it.
+- **`enabledMcp` is trust by configuration.** It enables servers by name for the session and is not fingerprinted; it still fails closed when a name is ambiguous. Prefer `/ap enable` for anything that is not under your control, and use the canonical id in `enabledMcp`.
 - **Containment** (realpath, after symlink resolution): `plugin.json`, `skills/`, every `SKILL.md` and `mcp.json` must resolve inside the plugin root; `./` MCP commands must exist as regular files inside it and are emitted as absolute paths so the spawn cwd can't redirect execution; `cwd` must exist (or is created under `PLUGIN_DATA`) and is emitted as its realpath; `../` and out-of-root absolute paths are rejected.
 - **No variable smuggling.** `${PLUGIN_ROOT}`/`${PLUGIN_DATA}` expand only in args/env/cwd — never in `command` — and the client sets both variables last, so a plugin's `env` cannot override them.
-- **Remote MCP URLs** must be `https` (plain `http` only on loopback), with no embedded credentials, query or fragment.
+- **Remote MCP URLs** must be `https` (plain `http` only on `localhost` or a loopback IP literal), with no embedded credentials or fragment; header names/values must be valid HTTP fields and unique case-insensitively.
+- **Bounded reads.** `plugin.json`, `mcp.json` and `marketplace.json` are capped at 1 MiB and each `SKILL.md` at 256 KiB; larger files are rejected/skipped and reported.
+- **No side effects for untrusted servers.** `PLUGIN_DATA` directories (and `${PLUGIN_DATA}` working directories) are created only when a server is enabled.
 - **No silent config mutation.** v2 registers through plugin transforms only; v1 manages only symlinks it created and never edits `opencode.json`.
 - **User configuration always wins.** Colliding skill ids and MCP names are skipped, never overwritten.
 - **No runtime dependencies** — no transitive supply chain.
 
 ## Conformance
 
-Validation follows the Agent Plugins 1.0.0 loading rules and failure boundaries (canonical schema semantics are implemented in code; nothing is fetched at runtime):
+Validation follows the Agent Plugins 1.0.0 and 1.1.0 loading rules and failure boundaries; `$schema` selects a version-keyed rule table (canonical schema semantics are implemented in code; nothing is fetched at runtime):
 
-- fatal manifest violations reject the plugin; unknown top-level fields and a non-object `extensions` field are non-fatal warnings;
+- fatal manifest violations reject the plugin; unknown top-level fields are non-fatal warnings; a non-object `extensions` field is a warning under 1.0.0 and fatal under 1.1.0 (where every namespace value must be an object);
+- 1.1.0 `displayName`, `privacyPolicyUrl` and `termsOfServiceUrl` are accepted; per-server `extensions` are accepted and ignored (a non-object value skips that server);
+- `mcp.json` must target the same Agent Plugins version as `plugin.json`, otherwise MCP is disabled for that plugin (§10.1);
+- `hooks.json` (1.1.0) is not implemented; a package that would otherwise load nothing gets a warning;
 - a component with the wrong filesystem kind or an escaping location is disabled as a component;
 - a malformed skill is skipped individually; a malformed MCP entry skips only that entry;
 - legacy `sse` transports are valid but unsupported and are skipped with a warning;
 - commands are one token, bare or `./`-relative, with no variables.
 
-The test suite includes fixtures modelled on real-world packages, symlink-escape cases for every path boundary (`plugin.json`, `skills/`, `SKILL.md`, `mcp.json`, `./` commands, `cwd`), marketplace install/update/uninstall lifecycles, npm resolution, the v1 skill farm and both adapters. A live smoke test (`bun run smoke`) verifies skill registration and the MCP `disabled` status against a real OpenCode v2 instance in an isolated HOME.
+The test suite includes fixtures modelled on real-world packages, symlink-escape cases for every path boundary (`plugin.json`, `skills/`, `SKILL.md`, `mcp.json`, `./` commands, `cwd`), marketplace install/update/uninstall lifecycles, npm resolution, the v1 skill farm and both adapters. A live smoke test (`bun run smoke`) verifies skill registration (body-only skill content, like native skills), a 1.1.0 package, and the MCP `disabled` status against a real OpenCode v2 instance in an isolated HOME.
 
 ## V1 / V2 matrix
 
@@ -158,6 +172,8 @@ The test suite includes fixtures modelled on real-world packages, symlink-escape
 This client implements the **portable core** of the spec. Two things stay
 deliberately out of scope:
 
+- Portable `hooks.json` (Agent Plugins 1.1.0) — not implemented yet; ignoring
+  an unsupported component type is conformant (§11.3).
 - `ai.opencode/` — the client-specific extension namespace (JS entry, agents,
   commands, modes, hooks). A package that ships only those components gets one
   warning naming them, instead of loading nothing in silence. Packages that
@@ -178,7 +194,7 @@ instead of double-registering it.
 
 - [ameshkov/opencode-agent-plugins](https://github.com/ameshkov/opencode-agent-plugins) — an alternative client with a config-based source list and a git-install CLI. This project differs in filesystem auto-discovery without config entries, in-editor `/ap` management (no external CLI), disabled-by-default MCP, marketplace catalogs, npm package sources, v1 support, and zero runtime dependencies.
 - [agent-plugins.org](https://agent-plugins.org) — specification, schemas and conformance checklist.
-- [anomalyco/opencode#40993](https://github.com/anomalyco/opencode/issues/40993) — the upstream feature request this plugin addresses.
+- [anomalyco/opencode#40993](https://github.com/anomalyco/opencode/issues/40993) — the upstream request for Agent Plugins support in core (closed as not planned on 2026-11-12); this plugin provides it as a plugin.
 
 ## Other OpenCode plugins by the same author
 

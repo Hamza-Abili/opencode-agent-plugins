@@ -147,8 +147,14 @@ describe("findWorktreeRoot", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  test("falls back to the filesystem root", () => {
-    expect(findWorktreeRoot("/tmp")).toBe("/");
+  test("never climbs to an unrelated ancestor without a git root", () => {
+    // No .git between /tmp and /: the project is the directory itself, so a
+    // plugin planted in /tmp/.agents/plugins by another user is not loaded
+    // from /tmp/<x>.
+    const dir = makeTempDir();
+    expect(findWorktreeRoot(dir)).toBe(path.resolve(dir));
+    expect(findWorktreeRoot("/")).toBe("/");
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -175,7 +181,6 @@ describe("discovery — client extension namespace", () => {
     expect(warning?.level).toBe("warning");
     expect(warning?.message).toContain("agents, plugin.ts");
     expect(warning?.message).toContain("no loadable skills or MCP servers");
-    expect(warning?.message).toContain("#40993");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

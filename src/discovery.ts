@@ -10,13 +10,16 @@
  * portable components and is reported once for what was left behind.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  homeDir,
   listEntries,
   lstatOrNull,
+  MAX_JSON_BYTES,
   pathExists,
-  readJSON,
+  readTextLimited,
   realpathOrNull,
   resolvedInside,
 } from "./fs.ts";
@@ -33,44 +36,66 @@ import type {
 
 /**
  * Directory scan roots, in precedence order: project-level directories walk
- * up from `cwd` to the git worktree root (nearest first, matching how
- * OpenCode discovers skills), then the global directories. Entries are
- * deduplicated by realpath so the same plugin is never loaded twice.
+ * up from `cwd` to the project root (nearest first, matching how OpenCode
+ * discovers skills), then the global directories. Entries are deduplicated
+ * by realpath so the same plugin is never loaded twice. The walk is bounded
+ * by `findWorktreeRoot`, so it never climbs above a git root, `$HOME` or a
+ * non-git `cwd`, and the filesystem root is never a project directory.
  */
 export function buildDefaultDirectories(cwd: string): string[] {
   const directories: string[] = [];
 
-  const projectRoot = findWorktreeRoot(cwd);
-  let current = cwd;
+  const start = path.resolve(cwd);
+  const projectRoot = findWorktreeRoot(start);
+  let current = start;
   for (;;) {
-    const candidate = path.join(current, ".agents", "plugins");
-    if (pathExists(candidate)) directories.push(candidate);
+    if (!isFilesystemRoot(current)) {
+      const candidate = path.join(current, ".agents", "plugins");
+      if (pathExists(candidate)) directories.push(candidate);
+    }
     if (current === projectRoot) break;
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
   }
 
-  const home = process.env.HOME ?? "";
-  const xdgData =
-    process.env.XDG_DATA_HOME || (home !== "" ? path.join(home, ".local", "share") : "");
-  for (const dir of [
-    home !== "" ? path.join(home, ".agents", "plugins") : "",
-    xdgData !== "" ? path.join(xdgData, "agents", "plugins") : "",
-  ]) {
-    if (dir !== "" && pathExists(dir)) directories.push(dir);
+  for (const dir of globalPluginDirectories()) {
+    if (pathExists(dir)) directories.push(dir);
   }
 
   return dedupeByRealpath(directories);
 }
 
-/** Walk up from `cwd` to the git worktree root (or the filesystem root). */
+/** The user-level plugin directories (`~/.agents/plugins`, XDG data). */
+export function globalPluginDirectories(): string[] {
+  const home = process.env.HOME ?? "";
+  const xdgData =
+    process.env.XDG_DATA_HOME || (home !== "" ? path.join(home, ".local", "share") : "");
+  return [
+    home !== "" ? path.join(home, ".agents", "plugins") : "",
+    xdgData !== "" ? path.join(xdgData, "agents", "plugins") : "",
+  ].filter((dir) => dir !== "");
+}
+
+export function isFilesystemRoot(dir: string): boolean {
+  return path.dirname(dir) === dir;
+}
+
+/**
+ * The project root for `cwd`: the nearest ancestor containing `.git`. The
+ * walk stops at `$HOME` and at the filesystem root; when no git root is found
+ * below them, the project is `cwd` itself (never an unrelated ancestor such
+ * as `/tmp`, where another local user could plant plugins).
+ */
 export function findWorktreeRoot(cwd: string): string {
-  let current = cwd;
+  const start = path.resolve(cwd);
+  const home = path.resolve(homeDir());
+  let current = start;
   for (;;) {
     if (pathExists(path.join(current, ".git"))) return current;
+    if (current === home) return start;
     const parent = path.dirname(current);
-    if (parent === current) return current;
+    if (parent === current) return start;
     current = parent;
   }
 }
@@ -155,6 +180,16 @@ function detectUnloadedExtensions(
   hasPortableComponents: boolean
 ): void {
   const namespaceDir = path.join(root, EXTENSION_NAMESPACE);
+  // Agent Plugins 1.1.0 hooks are a portable component this client does not
+  // implement yet. Ignoring it is conformant (§11.3); say so only when the
+  // package would otherwise appear to load and do nothing.
+  if (!hasPortableComponents && lstatOrNull(path.join(root, "hooks.json")) !== null) {
+    problems.push({
+      level: "warning",
+      message:
+        "hooks.json is not supported by this client yet — the plugin has no loadable skills or MCP servers",
+    });
+  }
   if (lstatOrNull(namespaceDir) === null) return;
 
   // Names only: the namespace must resolve to a directory inside the root
@@ -192,7 +227,7 @@ function detectUnloadedExtensions(
 
   problems.push({
     level: "warning",
-    message: `${EXTENSION_NAMESPACE}/ ships ${present.join(", ")} and no loadable skills or MCP servers — this client loads skills and MCP servers only (see anomalyco/opencode#40993)`,
+    message: `${EXTENSION_NAMESPACE}/ ships ${present.join(", ")} and no loadable skills or MCP servers — this client loads skills and MCP servers only`,
   });
 }
 
@@ -213,13 +248,20 @@ function discoverPlugin(root: string): PluginLoadResult | null {
     return { problems: [{ level: "error", message: "plugin.json is not a regular file" }] };
   }
 
-  const parsed = readJSON(realManifest as string);
-  if (parsed.error !== undefined) {
-    if (parsed.error.startsWith("cannot read")) return null;
-    return { problems: [{ level: "error", message: `plugin.json ${parsed.error}` }] };
+  const read = readTextLimited(realManifest as string, MAX_JSON_BYTES);
+  if ("error" in read) {
+    if (read.error.startsWith("cannot read")) return null;
+    return { problems: [{ level: "error", message: `plugin.json ${read.error}` }] };
   }
+  let parsedValue: unknown;
+  try {
+    parsedValue = JSON.parse(read.text);
+  } catch {
+    return { problems: [{ level: "error", message: "plugin.json invalid JSON" }] };
+  }
+  const manifestDigest = crypto.createHash("sha256").update(read.text).digest("hex");
 
-  const validated = validateManifest(parsed.value);
+  const validated = validateManifest(parsedValue);
   problems.push(...validated.problems);
   if (validated.manifest === undefined) {
     return { problems };
@@ -228,7 +270,7 @@ function discoverPlugin(root: string): PluginLoadResult | null {
   const skillsResult = discoverSkills(root);
   problems.push(...skillsResult.problems);
 
-  const mcpResult = parseMcp(root);
+  const mcpResult = parseMcp(root, validated.manifest.specVersion);
   problems.push(...mcpResult.problems);
 
   detectUnloadedExtensions(
@@ -243,6 +285,7 @@ function discoverPlugin(root: string): PluginLoadResult | null {
       root,
       slug: manifest.name,
       manifest,
+      manifestDigest,
       skills: skillsResult.skills,
       mcpServers: mcpResult.servers,
       problems,

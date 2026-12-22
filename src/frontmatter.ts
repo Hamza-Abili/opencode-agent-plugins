@@ -102,12 +102,16 @@ export function parseSkillFile(
   dirName: string,
   filePath: string
 ): ParsedSkill | SkillFailure {
-  if (!content.startsWith("---")) {
+  // A UTF-8 byte order mark is not part of the document.
+  const text = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const lines = text.split("\n");
+  if (lines[0]?.replace(/\r$/, "").trimEnd() !== "---") {
     return { error: "missing YAML frontmatter (must start with ---)" };
   }
 
-  const lines = content.split("\n");
-  const closeIndex = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
+  const closeIndex = lines.findIndex(
+    (line, index) => index > 0 && line.replace(/\r$/, "").trimEnd() === "---"
+  );
   if (closeIndex === -1) {
     return { error: "unterminated YAML frontmatter" };
   }
@@ -135,5 +139,8 @@ export function parseSkillFile(
     return { error: `description exceeds ${MAX_DESCRIPTION_LENGTH} characters` };
   }
 
-  return { skill: { name, description, path: filePath, content } };
+  // Native OpenCode skills expose the body after the frontmatter block, not
+  // the raw file; do the same so plugin skills behave identically.
+  const body = lines.slice(closeIndex + 1).join("\n");
+  return { skill: { name, description, path: filePath, content: body } };
 }
